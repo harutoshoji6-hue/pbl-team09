@@ -1,0 +1,152 @@
+{
+  "faces": {
+    "face_01.png": {
+      "has_face": true,
+      "image_size": [
+        512,
+        600
+      ],
+      "expected_face_center": [
+        267,
+        216
+      ],
+      "tolerance_px": 128,
+      "source": "Public Domain (US Navy portrait of Grace Hopper, matplotlib sample_data)"
+    },
+    "face_02.png": {
+      "has_face": true,
+      "image_size": [
+        512,
+        512
+      ],
+      "expected_face_center": [
+        224,
+        113
+      ],
+      "tolerance_px": 128,
+      "source": "Public Domain (NASA portrait of Eileen Collins, skimage.data.astronaut)"
+    },
+    "face_03.png": {
+      "has_face": true,
+      "image_size": [
+        260,
+        260
+      ],
+      "expected_face_center": [
+        129,
+        123
+      ],
+      "tolerance_px": 65,
+      "source": "AT&T Olivetti Faces Dataset subject #0 (CC BY 4.0)"
+    },
+    "face_04.png": {
+      "has_face": true,
+      "image_size": [
+        260,
+        260
+      ],
+      "expected_face_center": [
+        130,
+        130
+      ],
+      "tolerance_px": 65,
+      "source": "AT&T Olivetti Faces Dataset subject #1 (CC BY 4.0)"
+    },
+    "face_05.png": {
+      "has_face": true,
+      "image_size": [
+        260,
+        260
+      ],
+      "expected_face_center": [
+        128,
+        111
+      ],
+      "tolerance_px": 65,
+      "source": "AT&T Olivetti Faces Dataset subject #2 (CC BY 4.0)"
+    },
+    "face_06.png": {
+      "has_face": true,
+      "image_size": [
+        260,
+        260
+      ],
+      "expected_face_center": [
+        129,
+        114
+      ],
+      "tolerance_px": 65,
+      "source": "AT&T Olivetti Faces Dataset subject #3 (CC BY 4.0)"
+    },
+    "face_07.png": {
+      "has_face": true,
+      "image_size": [
+        260,
+        260
+      ],
+      "expected_face_center": [
+        137,
+        112
+      ],
+      "tolerance_px": 65,
+      "source": "AT&T Olivetti Faces Dataset subject #5 (CC BY 4.0)"
+    },
+    "face_08.png": {
+      "has_face": true,
+      "image_size": [
+        260,
+        260
+      ],
+      "expected_face_center": [
+        126,
+        104
+      ],
+      "tolerance_px": 65,
+      "source": "AT&T Olivetti Faces Dataset subject #6 (CC BY 4.0)"
+    },
+    "face_09.png": {
+      "has_face": true,
+      "image_size": [
+        260,
+        260
+      ],
+      "expected_face_center": [
+        121,
+        113
+      ],
+      "tolerance_px": 65,
+      "source": "AT&T Olivetti Faces Dataset subject #7 (CC BY 4.0)"
+    },
+    "face_10.png": {
+      "has_face": true,
+      "image_size": [
+        260,
+        260
+      ],
+      "expected_face_center": [
+        133,
+        121
+      ],
+      "tolerance_px": 65,
+      "source": "AT&T Olivetti Faces Dataset subject #8 (CC BY 4.0)"
+    }
+  },
+  "non_faces": {
+    "non_face_01.png": {
+      "has_face": false,
+      "image_size": [
+        600,
+        400
+      ],
+      "source": "CC0 Public Domain (skimage.data.coffee)"
+    },
+    "non_face_02.png": {
+      "has_face": false,
+      "image_size": [
+        300,
+        300
+      ],
+      "source": "Public Domain synthetic checkerboard (skimage.data.checkerboard)"
+    }
+  }
+}
