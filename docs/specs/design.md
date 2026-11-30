@@ -1,7 +1,7 @@
 # 設計書: フェイスバスター（Face Buster）
 
-- バージョン: v0.2（草案）
-- 対応する要求仕様書: docs/specs/requirements.md v1.0
+- バージョン: v0.3（草案）
+- 対応する要求仕様書: docs/specs/requirements.md v1.1
 - 最終更新日: 2026-11-30
 - ステータス: 草案（Day 3 設計レビューで担当者を記入し v1.0 に確定予定）
 
@@ -61,7 +61,9 @@ flowchart LR
   - `boss_hp: int`（`3` / `4` / `5`）
   - `max_active_whack: int`（`2` / `3` / `4`）、`max_active_shooting: int`（`3` / `5` / `6`）
   - `decoy_ratio: float`（`0.10` / `0.20` / `0.30`）、`boss_ratio: float`（`0.10` / `0.15` / `0.20`）
-  - `whack_duration_sec: float`（`1.5` / `1.1` / `0.8`）
+  - `whack_duration_sec: float`（モグラ通常・ニセモノの出現秒数: `1.5` / `1.1` / `0.8`。20FPS換算で `30` / `22` / `16` tick）
+  - `shooting_duration_sec: float`（射撃通常・ニセモノの出現秒数: `3.0` / `2.5` / `2.0`。20FPS換算で `60` / `50` / `40` tick）
+  - ※ボス（`kind == "boss"`）の初期出現時間は、両モードとも上記出現時間の **2.0倍**（モグラ: `60` / `44` / `32` tick、射撃: `120` / `100` / `80` tick）とする。
   - `shooting_speed_range: tuple[float, float]`（`(3.5, 6.0)` / `(5.0, 8.5)` / `(7.0, 12.0)`）
   - `miss_penalty: int`（`0` / `20` / `50`）
 - **`TargetEntity`**（`app/game_engine.py` で定義、モグラ・射撃共通のターゲット状態）:
@@ -72,7 +74,7 @@ flowchart LR
   - `kind: str`（`"normal"` / `"decoy"` / `"boss"`）
   - `hp: int`, `max_hp: int`
   - `state: str`（`"active"` / `"hit"`）
-  - `remaining_ticks: int`（`"hit"` 遷移時は `8` tick = `0.4秒` 固定）
+  - `remaining_ticks: int`（スポーン時は難易度・モード別の出現tick数、`"hit"` 遷移時は `8` tick = `0.4秒` 固定。`0` 以下になった時点で `engine.targets` から除去）
   - `last_delta_score: int`（ヒット・減点時に画面表示するスコア増減値）
 - **`ClickResult`**（`handle_click` の戻り値）:
   - `outcome: str`（`"hit_normal"` / `"hit_boss_damage"` / `"hit_boss_defeat"` / `"hit_decoy"` / `"miss"` / `"ignored"`）
@@ -152,20 +154,44 @@ flowchart LR
 - 対応REQ: REQ-008（AC-008-1, AC-008-2）
 
 ### DES-006: ゲーム進行・判定エンジンクラス `GameEngine`
-- シグネチャ:
+- シグネチャおよび公開属性（GUI側 `gui_window.py` から参照する属性名を以下に統一する）:
   - `class GameEngine:`
-  - `def __init__(self, canvas_width: int = 720, canvas_height: int = 520, rng: random.Random | None = None, highscore_store: HighScoreStore | None = None) -> None:`
-  - `def start_game(self, mode: str, difficulty: str, duration_sec: float = 30.0) -> None:`
-  - `def tick(self, dt_sec: float = 0.05) -> None:`
-  - `def handle_click(self, x: float, y: float) -> ClickResult:`
-- 入力 / 出力:
-  - `start_game`: スコア `0`、コンボ `0`、残り時間 `30.0秒` に初期化し、ゲームを `is_playing = True` にする。
-  - `tick`: 残り時間を `dt_sec` 減算し、ターゲットの移動・外周10px壁のみバウンド（ターゲット間はすり抜け）・寿命減算・新規スポーンを行う。残り時間が `0.0` 以下になったら `is_playing = False` に遷移し、`HighScoreStore.update_if_higher` を呼ぶ（経過・残り秒数はスコアに加算しない）。
+  - **公開インスタンス属性**:
+    - `canvas_width: int`（既定 `720`）、`canvas_height: int`（既定 `520`）
+    - `score: int`（現在のスコア、初期値 `0`）
+    - `combo: int`（現在のコンボ数、初期値 `0`）
+    - `remaining_sec: float`（残り秒数、初期値 `30.0`）
+    - `is_playing: bool`（プレイ中かどうか、初期値 `False`）
+    - `mode: str`（`"whack"` または `"shooting"`、初期値 `"whack"`）
+    - `difficulty: str`（`"easy"` / `"normal"` / `"hard"`、初期値 `"easy"`）
+    - `targets: list[TargetEntity]`（現在画面上に存在する `"active"` および `"hit"` 状態のターゲット一覧。先頭が奥・末尾が最前面）
+    - `highscore_store: HighScoreStore`（ハイスコア管理インスタンス）
+  - **公開メソッド**:
+    - `def __init__(self, canvas_width: int = 720, canvas_height: int = 520, rng: random.Random | None = None, highscore_store: HighScoreStore | None = None) -> None:`
+    - `def start_game(self, mode: str, difficulty: str, duration_sec: float = 30.0) -> None:`
+    - `def reset(self, mode: str, difficulty: str) -> None:`
+    - `def get_current_highscore(self) -> int:`
+    - `def tick(self, dt_sec: float = 0.05) -> None:`
+    - `def handle_click(self, x: float, y: float) -> ClickResult:`
+- 入力 / 出力・動作仕様:
+  - `start_game`: `mode`・`difficulty` を設定し、`score = 0`, `combo = 0`, `remaining_sec = duration_sec`, `targets.clear()`, `is_playing = True` に初期化する（`reset` は `is_playing = False` のまま同様に初期化する）。
+  - `get_current_highscore`: 現在の `self.mode`, `self.difficulty` に対する `self.highscore_store.get(self.mode, self.difficulty)` を返す。
+  - `tick`:
+    1. `is_playing == False` のときは何もしない。`remaining_sec = max(0.0, round(remaining_sec - dt_sec, 4))` とし、`remaining_sec <= 0.0` に達したら `is_playing = False` に遷移して `highscore_store.update_if_higher(mode, difficulty, score)` を呼び終了する（経過・残り秒数はスコアに加算しない）。
+    2. **既存ターゲットの更新と寿命消滅**: `self.targets` の各要素の `remaining_ticks` を `1` 減算し、`remaining_ticks > 0` のものだけを `self.targets` に残す（モグラ・射撃ともに時間経過で自動消滅するため、ニセモノで出現枠が埋まり続けることはない）。
+    3. **移動と壁バウンド（`"active"` のみ・`"hit"` は停止）**: シューティングモードでは **`state == "active"` のターゲットのみ** `x += vx, y += vy` で移動し、外周10px壁のみでバウンドする（ターゲット同士はすり抜け）。**`state == "hit"`（ダメージ表示中の0.4秒間）のターゲットは移動せずその場に固定（停止）する**。
+    4. **新規スポーンと種別ごとの同時出現上限**:
+       - 1回の `tick()` で新規スポーンするのは **最大1体まで** とする（現在 `state == "active"` の個体数が `max_active_whack` / `max_active_shooting` 未満のとき、スポーン確率 モグラ `0.25` / 射撃 `0.30` で1体生成し `self.targets.append(...)` する。モグラでは現在 `"active"` / `"hit"` が占有していない空き `slot_index` から選ぶ）。
+       - **ボスの同時出現上限**: `self.targets` 内で `state == "active"` かつ `kind == "boss"` の個体は **同時に最大1体まで** とする（すでに `"active"` なボスがいる場合はボス抽選を行わない）。
+       - **ニセモノの同時出現上限**: `state == "active"` かつ `kind == "decoy"` の個体は **`同時出現上限 - 1` 体まで** とする（画面上がすべてニセモノになるのを防止）。
+       - **シューティング時のサイズ決定**: ボスは `boss_radius` (`size_tier = "boss"`)、**ニセモノは中サイズ `shooting_radii[1]` (`size_tier = "medium"`) 固定**、通常ターゲットは小・中・大 (`shooting_radii[0..2]`) から等確率でランダム選択する。
+       - **初期寿命 `remaining_ticks`**: モグラ通常・ニセモノは `int(round(whack_duration_sec / 0.05))`、射撃通常・ニセモノは `int(round(shooting_duration_sec / 0.05))`、ボスは両モードともその **2倍** とする。
   - `handle_click`:
-    - シューティングモード等で複数ターゲットが重なる座標では、`active_targets` の**末尾（後から出現し最前面に描画される側）から逆順に走査**し、最初に `hypot(x - tx, y - ty) <= radius` を満たした `"active"` な1体のみを処理する（`AC-006-2`）。
-    - 通常ヒット: `combo += 1`、`int((100 + size_bonus + min(combo * 20, 200)) * multiplier)` を加算し、`state = "hit"`, `remaining_ticks = 8`（`0.4秒`）にする。
-    - ニセモノヒット: `combo = 0`、`score = max(0, score - 150)`、`state = "hit"`, `remaining_ticks = 8`。
-    - ボスヒット: `hp -= 1`。`hp > 0` なら `"active"` のまま継続（スコア・コンボ不変）。`hp == 0` で撃破したら `combo += 1`、`int((500 + min(combo * 20, 200)) * multiplier)` を加算し、`state = "hit"`, `remaining_ticks = 8` にする（ゲーム自体は残り時間 `0.0` まで継続）。
+    - `is_playing == False` のときは `ClickResult("ignored", 0, None)` を返す。
+    - 複数ターゲットが重なる座標では、`self.targets` の**末尾（後から出現し最前面に描画される側）から逆順に走査**し、最初に `hypot(x - tx, y - ty) <= radius` を満たした `state == "active"` な1体のみを処理する（`AC-006-2`）。
+    - 通常ヒット: `combo += 1`、`delta = int((100 + size_bonus + min(combo * 20, 200)) * multiplier)` を加算し、`state = "hit"`, `vx = 0.0`, `vy = 0.0`, `remaining_ticks = 8`（`0.4秒`）にしてその場に停止させる。
+    - ニセモノヒット: `combo = 0`、`score = max(0, score - 150)`、`state = "hit"`, `vx = 0.0`, `vy = 0.0`, `remaining_ticks = 8` にしてその場に停止させる。
+    - ボスヒット: `hp -= 1`。`hp > 0` なら `"active"` のまま移動・出現を継続（スコア・コンボ不変）。`hp == 0` で撃破したら `combo += 1`、`delta = int((500 + min(combo * 20, 200)) * multiplier)` を加算し、`state = "hit"`, `vx = 0.0`, `vy = 0.0`, `remaining_ticks = 8` にして停止させる（ゲーム自体は `remaining_sec == 0.0` まで継続）。
     - 空振り（どの `"active"` ターゲットにも当たらない）: `combo = 0`、`score = max(0, score - params.miss_penalty)`（初級 `0` / 中級 `20` / 上級 `50`）。
 - 事前条件 / 事後条件: `rng`（乱数生成器）を外部注入できるため、単体テストでシード固定による完全な再現テストが可能。
 - 例外: 未定義の `mode` / `difficulty` 指定時は `ValueError`。
@@ -264,3 +290,4 @@ flowchart LR
 |------------|------|----------|
 | v0.1 | 2026-11-17 | 初版（テンプレート配置） |
 | v0.2 | 2026-11-30 | `requirements.md v1.0` に基づき、3モジュール構成・データ構造・公開インタフェース（DES-001〜008）・状態遷移・エラー処理・テスト方針・要求対応表の草案を作成（担当者はDay 3で決定するため空欄） |
+| v0.3 | 2026-11-30 | PR #4 レビュー反映：`GameEngine` の公開属性名（`targets`, `remaining_sec` 等）の統一・明記、シューティング出現寿命（`shooting_duration_sec`・ボス2倍寿命）、1tick1体スポーンとボス同時1体/ニセモノ `上限-1` 制限＆ニセモノ中サイズ固定、`"hit"` 状態中の移動停止を明記 |
