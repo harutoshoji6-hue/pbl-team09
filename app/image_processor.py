@@ -5,6 +5,7 @@ This module has no dependency on PyQt5 so it can be unit-tested headlessly (NFR-
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import functools
 import hashlib
 import shutil
@@ -13,6 +14,18 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+
+@dataclass
+class TargetSprites:
+    """Pre-generated target image sprites passed to the GUI module (DES-003)."""
+
+    face_detected: bool
+    cropped_bgr: np.ndarray
+    normal_rgba: np.ndarray
+    hit_rgba: np.ndarray
+    decoy_rgba: np.ndarray
+    boss_rgba: np.ndarray
 
 CASCADE_PATH: Path = (
     Path(__file__).resolve().parent.parent
@@ -130,15 +143,32 @@ def extract_face_or_center(
     img_h, img_w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     classifier = _load_face_cascade_cached(str(CASCADE_PATH))
-    faces = classifier.detectMultiScale(
-        gray,
+
+    max_dim = max(img_h, img_w)
+    if max_dim > 640:
+        det_scale = 640.0 / max_dim
+        det_w = max(1, int(round(img_w * det_scale)))
+        det_h = max(1, int(round(img_h * det_scale)))
+        det_gray = cv2.resize(gray, (det_w, det_h), interpolation=cv2.INTER_AREA)
+        min_face = max(20, int(round(30 * det_scale)))
+    else:
+        det_scale = 1.0
+        det_gray = gray
+        min_face = 30
+
+    raw_faces = classifier.detectMultiScale(
+        det_gray,
         scaleFactor=1.1,
         minNeighbors=5,
-        minSize=(30, 30),
+        minSize=(min_face, min_face),
     )
 
-    if len(faces) > 0:
-        x, y, w, h = max(faces, key=lambda rect: int(rect[2]) * int(rect[3]))
+    if len(raw_faces) > 0:
+        rx, ry, rw, rh = max(raw_faces, key=lambda rect: int(rect[2]) * int(rect[3]))
+        x = rx / det_scale
+        y = ry / det_scale
+        w = rw / det_scale
+        h = rh / det_scale
         cx = x + w / 2.0
         cy = y + h / 2.0
         side = int(round(max(w, h) * _FACE_CROP_MARGIN_SCALE))
@@ -260,3 +290,186 @@ def make_decoy_image(bgr_img: np.ndarray) -> np.ndarray:
     blue_tint = np.empty_like(shifted_bgr)
     blue_tint[:, :] = (255, 110, 0)
     return cv2.addWeighted(shifted_bgr, 0.82, blue_tint, 0.18, 0)
+
+
+def _validate_rgb_tuple(border_rgb: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Validate an RGB color tuple of 3 integers in [0, 255]."""
+    if not isinstance(border_rgb, (tuple, list)) or len(border_rgb) != 3:
+        raise ValueError("border_rgb must be a 3-tuple of integers in [0, 255].")
+    validated: list[int] = []
+    for channel in border_rgb:
+        if isinstance(channel, bool) or not isinstance(channel, (int, np.integer)):
+            raise ValueError("border_rgb channels must be integers.")
+        val = int(channel)
+        if val < 0 or val > 255:
+            raise ValueError("border_rgb channels must be in range [0, 255].")
+        validated.append(val)
+    return (validated[0], validated[1], validated[2])
+
+
+def make_boss_image(bgr_img: np.ndarray) -> np.ndarray:
+    """Generate a high-contrast, red-emphasized strong-enemy base BGR image (DES-003).
+
+    Args:
+        bgr_img: Input 3-channel BGR image array.
+
+    Returns:
+        Same-resolution uint8 BGR ``np.ndarray`` with enhanced contrast and crimson tint.
+
+    Raises:
+        ValueError: If ``bgr_img`` is empty or has an invalid shape.
+    """
+    img = _validate_bgr_image(bgr_img)
+    contrasted = cv2.convertScaleAbs(img, alpha=1.35, beta=-15)
+    b_ch = np.clip(contrasted[:, :, 0].astype(np.float32) * 0.65, 0.0, 255.0).astype(np.uint8)
+    g_ch = np.clip(contrasted[:, :, 1].astype(np.float32) * 0.65, 0.0, 255.0).astype(np.uint8)
+    r_ch = np.clip(contrasted[:, :, 2].astype(np.float32) * 1.25 + 45.0, 45.0, 255.0).astype(np.uint8)
+    result = cv2.merge((b_ch, g_ch, r_ch))
+
+    if np.array_equal(result, img):
+        result = result.copy()
+        result[:, :, 1] = np.uint8(30)
+
+    return result
+
+
+def to_circular_rgba(
+    bgr_img: np.ndarray,
+    border_rgb: tuple[int, int, int],
+    is_boss: bool = False,
+) -> np.ndarray:
+    """Convert a BGR image into a circular RGBA sprite with border (and crown for strong enemy).
+
+    When ``is_boss=True``, draws a double red border and an upper polygon crown mark with
+    no text (per CR-001 / DES-003). Pixels outside the circle always have ``alpha == 0``.
+
+    Args:
+        bgr_img: Input 3-channel BGR image array.
+        border_rgb: Border color in ``(R, G, B)`` order.
+        is_boss: Whether to render strong-enemy double red border and upper crown mark.
+
+    Returns:
+        Circular RGBA ``np.ndarray`` with ``shape=(H, W, 4)`` and ``dtype=uint8``.
+
+    Raises:
+        ValueError: If ``bgr_img`` or ``border_rgb`` is invalid.
+    """
+    img = _validate_bgr_image(bgr_img)
+    rgb_color = _validate_rgb_tuple(border_rgb)
+
+    h, w = img.shape[:2]
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    alpha = np.zeros((h, w), dtype=np.uint8)
+
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    max_r = min(h, w) / 2.0 - 0.5
+
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot(xx - cx, yy - cy)
+    inside_circle = dist <= max_r
+    alpha[inside_circle] = 255
+
+    min_dim = min(h, w)
+    if not is_boss:
+        thickness = max(2, int(round(min_dim * 0.04)))
+        ring_mask = inside_circle & (dist >= max_r - thickness)
+        rgb[ring_mask] = rgb_color
+    else:
+        boss_red = rgb_color if rgb_color[0] > rgb_color[2] else (230, 25, 25)
+        outer_t = max(2, int(round(min_dim * 0.035)))
+        gap_t = max(2, int(round(min_dim * 0.02)))
+        inner_t = max(2, int(round(min_dim * 0.025)))
+
+        r1 = max_r - outer_t
+        r2 = r1 - gap_t
+        r3 = r2 - inner_t
+
+        outer_ring = inside_circle & (dist >= r1)
+        gap_ring = (dist < r1) & (dist >= r2)
+        inner_ring = (dist < r2) & (dist >= r3)
+
+        rgb[outer_ring] = boss_red
+        rgb[gap_ring] = (25, 15, 15)
+        rgb[inner_ring] = boss_red
+
+        # Draw upper polygon crown mark strictly inside the circle (no text per CR-001).
+        cx_i = w // 2
+        y_bot = int(round(h * 0.25))
+        y_val = int(round(h * 0.19))
+        y_side = int(round(h * 0.14))
+        y_mid = int(round(h * 0.11))
+        hw_base = max(3, int(round(w * 0.12)))
+        hw_tip = max(4, int(round(w * 0.14)))
+        hw_val = max(2, int(round(w * 0.065)))
+
+        crown_pts = np.array(
+            [
+                [cx_i - hw_base, y_bot],
+                [cx_i - hw_tip, y_side],
+                [cx_i - hw_val, y_val],
+                [cx_i, y_mid],
+                [cx_i + hw_val, y_val],
+                [cx_i + hw_tip, y_side],
+                [cx_i + hw_base, y_bot],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(rgb, [crown_pts], (255, 215, 0), lineType=cv2.LINE_AA)
+        outline_thickness = max(1, min_dim // 80)
+        cv2.polylines(
+            rgb,
+            [crown_pts],
+            isClosed=True,
+            color=(150, 25, 0),
+            thickness=outline_thickness,
+            lineType=cv2.LINE_AA,
+        )
+
+    # Ensure every pixel outside the circle is strictly (0, 0, 0, 0).
+    outside_circle = ~inside_circle
+    rgb[outside_circle] = 0
+    alpha[outside_circle] = 0
+
+    return np.dstack((rgb, alpha))
+
+
+def build_target_sprites(
+    bgr_img: np.ndarray,
+    effect_type: str,
+    out_size: int = 160,
+) -> TargetSprites:
+    """Crop face/center and build all 4 circular RGBA target sprites in one call (DES-003).
+
+    Args:
+        bgr_img: Input 3-channel BGR image array.
+        effect_type: Hit damage effect identifier (``"mosaic"``, ``"warp"``, ``"edge"``).
+        out_size: Square output sprite dimension in pixels (default ``160``).
+
+    Returns:
+        ``TargetSprites`` containing ``face_detected``, ``cropped_bgr``, and 4 RGBA sprites.
+
+    Raises:
+        ValueError: If ``bgr_img``, ``effect_type``, or ``out_size`` is invalid.
+    """
+    if not isinstance(effect_type, str) or effect_type not in _VALID_EFFECT_TYPES:
+        raise ValueError(f"Unknown effect_type: {effect_type!r}")
+
+    cropped_bgr, face_detected = extract_face_or_center(bgr_img, out_size=out_size)
+    hit_bgr = apply_hit_effect(cropped_bgr, effect_type)
+    decoy_bgr = make_decoy_image(cropped_bgr)
+    boss_bgr = make_boss_image(cropped_bgr)
+
+    normal_rgba = to_circular_rgba(cropped_bgr, border_rgb=(255, 215, 0), is_boss=False)
+    hit_rgba = to_circular_rgba(hit_bgr, border_rgb=(255, 50, 50), is_boss=False)
+    decoy_rgba = to_circular_rgba(decoy_bgr, border_rgb=(50, 150, 255), is_boss=False)
+    boss_rgba = to_circular_rgba(boss_bgr, border_rgb=(230, 25, 25), is_boss=True)
+
+    return TargetSprites(
+        face_detected=face_detected,
+        cropped_bgr=cropped_bgr,
+        normal_rgba=normal_rgba,
+        hit_rgba=hit_rgba,
+        decoy_rgba=decoy_rgba,
+        boss_rgba=boss_rgba,
+    )
