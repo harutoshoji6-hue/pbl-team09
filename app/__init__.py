@@ -1,0 +1,1 @@
+"""Face Buster application package."""
