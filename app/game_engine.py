@@ -18,6 +18,8 @@ WHACK_SLOT_CENTERS: tuple[tuple[int, int], ...] = tuple(
 
 HIT_DISPLAY_TICKS: int = 8  # 0.4秒間 (@20FPS = 50ms/tick)
 WHACK_SPAWN_PROB: float = 0.25
+SHOOTING_SPAWN_PROB: float = 0.30
+WALL_MARGIN: int = 10
 
 
 @dataclass(frozen=True)
@@ -256,6 +258,9 @@ class GameEngine:
         params = get_difficulty_params(self.difficulty)
         if self.mode == "whack":
             self._spawn_whack_if_needed(params)
+        else:
+            self._update_shooting_movement()
+            self._spawn_shooting_if_needed(params)
 
     def _choose_target_kind(self, params: DifficultyParams, max_active: int) -> str:
         """ボス同時1体上限・ニセモノ (上限-1) 体制限を守って種別を抽選する."""
@@ -322,6 +327,94 @@ class GameEngine:
                 remaining_ticks=base_ticks,
             )
         self.targets.append(entity)
+
+    def _update_shooting_movement(self) -> None:
+        """シューティングモードで active ターゲットのみを等速移動し、外周10px壁のみでバウンドさせる."""
+        for target in self.targets:
+            if target.state != "active":
+                continue
+
+            target.x += target.vx
+            target.y += target.vy
+            r = target.radius
+
+            min_x = float(WALL_MARGIN + r)
+            max_x = float(self.canvas_width - WALL_MARGIN - r)
+            if target.x < min_x:
+                target.x = min_x
+                target.vx = abs(target.vx)
+            elif target.x > max_x:
+                target.x = max_x
+                target.vx = -abs(target.vx)
+
+            min_y = float(WALL_MARGIN + r)
+            max_y = float(self.canvas_height - WALL_MARGIN - r)
+            if target.y < min_y:
+                target.y = min_y
+                target.vy = abs(target.vy)
+            elif target.y > max_y:
+                target.y = max_y
+                target.vy = -abs(target.vy)
+
+    def _spawn_shooting_if_needed(self, params: DifficultyParams) -> None:
+        """シューティングモードで1tick最大1体を安全領域にスポーンさせる."""
+        active_count = sum(1 for t in self.targets if t.state == "active")
+        if active_count >= params.max_active_shooting:
+            return
+        if self._rng.random() >= SHOOTING_SPAWN_PROB:
+            return
+
+        kind = self._choose_target_kind(params, params.max_active_shooting)
+        base_ticks = int(round(params.shooting_duration_sec / 0.05))
+
+        if kind == "boss":
+            radius = params.boss_radius
+            size_tier = "boss"
+            hp = params.boss_hp
+            ticks = base_ticks * 2
+        elif kind == "decoy":
+            radius = params.shooting_radii[1]
+            size_tier = "medium"
+            hp = 1
+            ticks = base_ticks
+        else:
+            tier_idx = self._rng.randrange(3)
+            size_tier = ("small", "medium", "large")[tier_idx]
+            radius = params.shooting_radii[tier_idx]
+            hp = 1
+            ticks = base_ticks
+
+        low_x = float(radius + 20)
+        high_x = max(low_x, float(self.canvas_width - radius - 20))
+        low_y = float(radius + 20)
+        high_y = max(low_y, float(self.canvas_height - radius - 60))
+        x = self._rng.uniform(low_x, high_x)
+        y = self._rng.uniform(low_y, high_y)
+
+        speed = self._rng.uniform(
+            params.shooting_speed_range[0],
+            params.shooting_speed_range[1],
+        )
+        angle = self._rng.uniform(0.0, 2.0 * math.pi)
+        vx = math.cos(angle) * speed
+        vy = math.sin(angle) * speed
+
+        self.targets.append(
+            TargetEntity(
+                slot_index=None,
+                x=x,
+                y=y,
+                vx=vx,
+                vy=vy,
+                radius=radius,
+                size_tier=size_tier,
+                kind=kind,
+                hp=hp,
+                max_hp=hp,
+                state="active",
+                remaining_ticks=ticks,
+            )
+        )
 
     def handle_click(self, x: float, y: float) -> ClickResult:
         """クリック座標 (x, y) に対する当たり判定とスコア更新を行う."""

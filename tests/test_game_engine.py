@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
 import json
+import math
 from pathlib import Path
 import random
 import tempfile
@@ -394,6 +395,214 @@ class TestWhackGameEngineReq002To005(unittest.TestCase):
             self.assertEqual(engine.get_current_highscore(), 450)
             # 終了後のクリックは ignored
             self.assertEqual(engine.handle_click(140.0, 120.0).outcome, "ignored")
+
+
+class TestShootingGameEngineReq006(unittest.TestCase):
+    """REQ-006 / REQ-007 / REQ-008 / DES-006: シューティングモードの移動・壁バウンド・重なり優先判定の単体テスト."""
+
+    def _make_engine(self, tmpdir: str, seed: int = 123) -> GameEngine:
+        store = HighScoreStore(Path(tmpdir) / "highscores.json")
+        return GameEngine(rng=random.Random(seed), highscore_store=store)
+
+    def test_req_006_ac_006_1_spawn_safe_zone_decoy_medium_size_and_lifetime(self) -> None:
+        """REQ-006 / AC-006-1: 安全領域スポーン・1tick最大1体・ニセモノ中サイズ固定・強敵1体/ニセモノ上限-1・寿命消滅."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir, seed=19)
+            engine.start_game("shooting", "normal", duration_sec=30.0)
+            params = get_difficulty_params("normal")
+            base_ticks = int(round(params.shooting_duration_sec / 0.05))  # 50 ticks
+
+            spawned_kinds: set[str] = set()
+            for _ in range(200):
+                before_ids = {id(t) for t in engine.targets}
+                engine.tick(0.05)
+                after_ids = {id(t) for t in engine.targets}
+                newly_spawned = [t for t in engine.targets if id(t) in (after_ids - before_ids)]
+                self.assertLessEqual(len(newly_spawned), 1)
+
+                for nt in newly_spawned:
+                    spawned_kinds.add(nt.kind)
+                    self.assertIsNone(nt.slot_index)
+                    r = nt.radius
+                    # スポーン安全領域: [r + 20, W - r - 20] x [r + 20, H - r - 60]
+                    self.assertGreaterEqual(nt.x, r + 20)
+                    self.assertLessEqual(nt.x, engine.canvas_width - r - 20)
+                    self.assertGreaterEqual(nt.y, r + 20)
+                    self.assertLessEqual(nt.y, engine.canvas_height - r - 60)
+
+                    # 速度範囲検証
+                    speed = math.hypot(nt.vx, nt.vy)
+                    self.assertGreaterEqual(speed, params.shooting_speed_range[0] - 1e-6)
+                    self.assertLessEqual(speed, params.shooting_speed_range[1] + 1e-6)
+
+                    # ニセモノは中サイズ固定、強敵は寿命2倍
+                    if nt.kind == "decoy":
+                        self.assertEqual(nt.size_tier, "medium")
+                        self.assertEqual(nt.radius, params.shooting_radii[1])
+                        self.assertEqual(nt.remaining_ticks, base_ticks)
+                    elif nt.kind == "boss":
+                        self.assertEqual(nt.size_tier, "boss")
+                        self.assertEqual(nt.radius, params.boss_radius)
+                        self.assertEqual(nt.remaining_ticks, base_ticks * 2)
+                    else:
+                        self.assertIn(nt.size_tier, ("small", "medium", "large"))
+                        self.assertIn(nt.radius, params.shooting_radii)
+                        self.assertEqual(nt.remaining_ticks, base_ticks)
+
+                active = [t for t in engine.targets if t.state == "active"]
+                self.assertLessEqual(len(active), params.max_active_shooting)
+                self.assertLessEqual(sum(1 for t in active if t.kind == "boss"), 1)
+                self.assertLessEqual(
+                    sum(1 for t in active if t.kind == "decoy"),
+                    params.max_active_shooting - 1,
+                )
+
+            self.assertEqual(spawned_kinds, {"normal", "decoy", "boss"})
+
+    def test_req_006_ac_006_1_wall_bounce_10px_pass_through_and_hit_state_stops(self) -> None:
+        """REQ-006 (AC-006-1) & REQ-002 (AC-002-2): 外周10px壁のみバウンド・ターゲット間すり抜け・hit状態は移動停止."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+            engine.start_game("shooting", "easy")
+            # 新規ランダムスポーンを抑止して物理挙動のみ厳密に検証
+            engine._rng = mock_zero_spawn_rng = random.Random(0)
+            mock_zero_spawn_rng.random = lambda: 0.99  # type: ignore[method-assign]
+
+            # 1. 左壁・上壁でのバウンド (r=45, 境界は 10+45=55)
+            t_tl = TargetEntity(
+                slot_index=None, x=58.0, y=58.0, vx=-10.0, vy=-10.0,
+                radius=45, size_tier="small", kind="normal",
+                hp=1, max_hp=1, state="active", remaining_ticks=30,
+            )
+            # 2. 右壁・下壁でのバウンド (W=720 -> 710-45=665, H=520 -> 510-45=465)
+            t_br = TargetEntity(
+                slot_index=None, x=662.0, y=462.0, vx=10.0, vy=10.0,
+                radius=45, size_tier="small", kind="normal",
+                hp=1, max_hp=1, state="active", remaining_ticks=30,
+            )
+            # 3. 中央で互いに衝突・重なる2体（反発せずすり抜けること）
+            t_cross_a = TargetEntity(
+                slot_index=None, x=350.0, y=260.0, vx=8.0, vy=0.0,
+                radius=50, size_tier="medium", kind="normal",
+                hp=1, max_hp=1, state="active", remaining_ticks=30,
+            )
+            t_cross_b = TargetEntity(
+                slot_index=None, x=360.0, y=260.0, vx=-8.0, vy=0.0,
+                radius=50, size_tier="medium", kind="decoy",
+                hp=1, max_hp=1, state="active", remaining_ticks=30,
+            )
+            engine.targets = [t_tl, t_br, t_cross_a, t_cross_b]
+
+            engine.tick(0.05)
+
+            # 左上壁バウンド後: 速度が正に反転し、境界内に収まる
+            self.assertGreater(t_tl.vx, 0.0)
+            self.assertGreater(t_tl.vy, 0.0)
+            self.assertGreaterEqual(t_tl.x - t_tl.radius, 10.0)
+            self.assertGreaterEqual(t_tl.y - t_tl.radius, 10.0)
+
+            # 右下壁バウンド後: 速度が負に反転し、境界内に収まる
+            self.assertLess(t_br.vx, 0.0)
+            self.assertLess(t_br.vy, 0.0)
+            self.assertLessEqual(t_br.x + t_br.radius, engine.canvas_width - 10.0)
+            self.assertLessEqual(t_br.y + t_br.radius, engine.canvas_height - 10.0)
+
+            # ターゲット同士は反発せず等速直進のまま通過（すり抜け）すること
+            self.assertEqual(t_cross_a.vx, 8.0)
+            self.assertEqual(t_cross_b.vx, -8.0)
+            self.assertEqual(t_cross_a.x, 358.0)
+            self.assertEqual(t_cross_b.x, 352.0)
+
+            # ヒット後 (state == "hit") は tick が進んでも座標が一切動かないこと
+            # (t_cross_b と重なっていない右端付近をクリックして t_cross_a をヒットさせる)
+            engine.handle_click(405.0, 260.0)
+            self.assertEqual(t_cross_a.state, "hit")
+            frozen_pos = (t_cross_a.x, t_cross_a.y)
+            engine.tick(0.05)
+            self.assertEqual((t_cross_a.x, t_cross_a.y), frozen_pos)
+
+    def test_req_006_ac_006_2_overlap_frontmost_priority_and_size_bonus(self) -> None:
+        """REQ-006 / AC-006-2: 重なりクリック時は最前面(末尾)のactive 1体のみ判定し、サイズボーナスを適用."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+            engine.start_game("shooting", "hard")  # 倍率 1.5
+            engine.score = 300
+
+            # 同一座標 (300, 250) に奥から [強敵(active), ニセモノ(active), 通常(すでにhit)] が重なる状態
+            back_boss = TargetEntity(
+                slot_index=None, x=300.0, y=250.0, vx=2.0, vy=2.0,
+                radius=70, size_tier="boss", kind="boss",
+                hp=5, max_hp=5, state="active", remaining_ticks=80,
+            )
+            mid_decoy = TargetEntity(
+                slot_index=None, x=300.0, y=250.0, vx=-2.0, vy=2.0,
+                radius=48, size_tier="medium", kind="decoy",
+                hp=1, max_hp=1, state="active", remaining_ticks=40,
+            )
+            front_already_hit = TargetEntity(
+                slot_index=None, x=300.0, y=250.0, vx=0.0, vy=0.0,
+                radius=60, size_tier="large", kind="normal",
+                hp=1, max_hp=1, state="hit", remaining_ticks=5,
+            )
+            engine.targets = [back_boss, mid_decoy, front_already_hit]
+
+            # 1回目のクリック: 既に hit の front は無視され、最前面の active である mid_decoy だけに当たる
+            r1 = engine.handle_click(300.0, 250.0)
+            self.assertEqual(r1.outcome, "hit_decoy")
+            self.assertEqual(mid_decoy.state, "hit")
+            self.assertEqual(back_boss.hp, 5)  # 奥の強敵は無傷
+            self.assertEqual(engine.score, 150)
+
+            # 2回目のクリック: 今度は back_boss が最前面の active なので強敵にダメージが入る
+            r2 = engine.handle_click(300.0, 250.0)
+            self.assertEqual(r2.outcome, "hit_boss_damage")
+            self.assertEqual(back_boss.hp, 4)
+
+            # サイズボーナス検証 (小:+100, 中:+50, 大:+0) × 倍率 1.5
+            engine.targets.clear()
+            engine.score = 0
+            engine.combo = 0
+            t_small = TargetEntity(None, 100.0, 100.0, 0.0, 0.0, 35, "small", "normal", 1, 1, "active", 40)
+            t_med = TargetEntity(None, 200.0, 100.0, 0.0, 0.0, 48, "medium", "normal", 1, 1, "active", 40)
+            t_large = TargetEntity(None, 300.0, 100.0, 0.0, 0.0, 60, "large", "normal", 1, 1, "active", 40)
+            engine.targets = [t_small, t_med, t_large]
+
+            # combo=1, small(+100): int((100 + 100 + 20) * 1.5) = 330
+            self.assertEqual(engine.handle_click(100.0, 100.0).score_delta, 330)
+            # combo=2, medium(+50): int((100 + 50 + 40) * 1.5) = 285
+            self.assertEqual(engine.handle_click(200.0, 100.0).score_delta, 285)
+            # combo=3, large(+0): int((100 + 0 + 60) * 1.5) = 240
+            self.assertEqual(engine.handle_click(300.0, 100.0).score_delta, 240)
+
+    def test_req_006_ac_006_4_and_ac_006_5_miss_and_end_saves_shooting_highscore(self) -> None:
+        """REQ-006 (AC-006-4, AC-006-5) & REQ-008: 射撃モードの空振り減点・強敵撃破後継続・終了時ハイスコア更新."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+            engine.start_game("shooting", "normal", duration_sec=0.10)
+            boss = TargetEntity(None, 250.0, 200.0, 3.0, 3.0, 75, "boss", "boss", 1, 4, "active", 100)
+            engine.targets = [boss]
+
+            # 強敵撃破 -> ゲームは終了せず継続
+            res_defeat = engine.handle_click(250.0, 200.0)
+            self.assertEqual(res_defeat.outcome, "hit_boss_defeat")
+            self.assertTrue(engine.is_playing)
+            score_after_boss = engine.score  # int((500 + 20) * 1.2) = 624
+            self.assertEqual(score_after_boss, 624)
+
+            # 空振りクリック -> 中級なので -20点、コンボ0
+            res_miss = engine.handle_click(10.0, 10.0)
+            self.assertEqual(res_miss.outcome, "miss")
+            self.assertEqual(engine.score, 604)
+            self.assertEqual(engine.combo, 0)
+
+            # 残り時間 0.0秒まで進める -> 終了＆秒数非換算＆shooting×normal のハイスコア保存
+            engine.tick(0.05)
+            engine.tick(0.05)
+            self.assertFalse(engine.is_playing)
+            self.assertEqual(engine.remaining_sec, 0.0)
+            self.assertEqual(engine.score, 604)
+            self.assertEqual(engine.highscore_store.get("shooting", "normal"), 604)
+            self.assertEqual(engine.highscore_store.get("whack", "normal"), 0)
 
 
 if __name__ == "__main__":
