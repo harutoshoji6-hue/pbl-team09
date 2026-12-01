@@ -1,6 +1,6 @@
-"""Unit tests for app.image_processor (T-001: DES-001, DES-002).
+"""Unit tests for app.image_processor (T-001, T-002: DES-001, DES-002, DES-003).
 
-Covers REQ-001 (AC-001-1, AC-001-2, AC-001-3) and NFR-002.
+Covers REQ-001 (AC-001-1..4), REQ-002 (AC-002-1), REQ-003 (AC-003-1), and NFR-002.
 """
 
 from __future__ import annotations
@@ -194,6 +194,110 @@ class TestExtractFaceOrCenter(unittest.TestCase):
 
         self.assertEqual(cropped.shape, (160, 160, 3))
         self.assertTrue(detected, "Expected face detection to succeed via ASCII temp copy")
+
+
+class TestApplyHitEffect(unittest.TestCase):
+    """Tests for DES-003: apply_hit_effect (REQ-002 / AC-002-1)."""
+
+    def test_req_002_ac_002_1_three_effects_preserve_resolution_and_change_pixels(self) -> None:
+        """REQ-002 (AC-002-1): mosaic/warp/edge keep exact shape & uint8 and alter pixel values."""
+        src = image_processor.load_image(FACES_DIR / "face_01.png")
+        square_img, _ = image_processor.extract_face_or_center(src, out_size=160)
+        rect_img = cv2.resize(src, (140, 96), interpolation=cv2.INTER_AREA)
+
+        for sample in (square_img, rect_img):
+            original_copy = sample.copy()
+            results: dict[str, np.ndarray] = {}
+
+            for effect_type in ("mosaic", "warp", "edge"):
+                out = image_processor.apply_hit_effect(sample, effect_type)
+
+                self.assertIsInstance(out, np.ndarray)
+                self.assertEqual(out.shape, sample.shape)
+                self.assertEqual(out.dtype, np.uint8)
+                np.testing.assert_array_equal(
+                    sample,
+                    original_copy,
+                    err_msg=f"apply_hit_effect({effect_type!r}) must not mutate input in-place",
+                )
+                self.assertFalse(
+                    np.array_equal(out, sample),
+                    f"apply_hit_effect({effect_type!r}) must produce changed pixel values",
+                )
+                results[effect_type] = out
+
+            # Ensure all 3 effects are visually distinct from one another.
+            self.assertFalse(np.array_equal(results["mosaic"], results["warp"]))
+            self.assertFalse(np.array_equal(results["mosaic"], results["edge"]))
+            self.assertFalse(np.array_equal(results["warp"], results["edge"]))
+
+    def test_req_002_ac_002_1_unknown_effect_or_invalid_image_raises_value_error(self) -> None:
+        """REQ-002 (AC-002-1) / DES-003: Unknown effect_type or invalid image raises ValueError."""
+        valid_img = np.full((80, 80, 3), (60, 120, 180), dtype=np.uint8)
+
+        for bad_effect in ("unknown", "", "blur", "MOSAIC"):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_effect!r}"):
+                image_processor.apply_hit_effect(valid_img, bad_effect)
+
+        for bad_img in (
+            np.empty((0, 0, 3), dtype=np.uint8),
+            np.zeros((64, 64), dtype=np.uint8),
+            np.zeros((64, 64, 4), dtype=np.uint8),
+        ):
+            with self.assertRaises(ValueError):
+                image_processor.apply_hit_effect(bad_img, "mosaic")
+
+
+class TestMakeDecoyImage(unittest.TestCase):
+    """Tests for DES-003: make_decoy_image (REQ-003 / AC-003-1)."""
+
+    def test_req_003_ac_003_1_make_decoy_image_shifts_hsv_hue_on_color_image(self) -> None:
+        """REQ-003 (AC-003-1): Decoy image preserves resolution and changes mean HSV Hue to blue."""
+        src = image_processor.load_image(FACES_DIR / "face_01.png")
+        square_img, _ = image_processor.extract_face_or_center(src, out_size=160)
+        rect_img = cv2.resize(src, (150, 100), interpolation=cv2.INTER_AREA)
+
+        for sample in (square_img, rect_img):
+            original_copy = sample.copy()
+            decoy = image_processor.make_decoy_image(sample)
+
+            self.assertIsInstance(decoy, np.ndarray)
+            self.assertEqual(decoy.shape, sample.shape)
+            self.assertEqual(decoy.dtype, np.uint8)
+            np.testing.assert_array_equal(sample, original_copy)
+            self.assertFalse(np.array_equal(decoy, sample))
+
+            orig_hsv = cv2.cvtColor(sample, cv2.COLOR_BGR2HSV)
+            decoy_hsv = cv2.cvtColor(decoy, cv2.COLOR_BGR2HSV)
+            orig_hue_mean = float(orig_hsv[:, :, 0].mean())
+            decoy_hue_mean = float(decoy_hsv[:, :, 0].mean())
+            self.assertNotAlmostEqual(orig_hue_mean, decoy_hue_mean, places=1)
+            self.assertGreater(abs(decoy_hue_mean - orig_hue_mean), 15.0)
+            # Decoy should be bluish (Blue channel mean > Red channel mean on portrait).
+            self.assertGreater(float(decoy[:, :, 0].mean()), float(decoy[:, :, 2].mean()))
+
+    def test_req_003_ac_003_1_make_decoy_image_shifts_hue_on_grayscale_face(self) -> None:
+        """REQ-003 (AC-003-1): Even on grayscale BGR portraits (S=0), decoy shifts HSV Hue mean."""
+        gray_face = image_processor.load_image(FACES_DIR / "face_03.png")
+        decoy = image_processor.make_decoy_image(gray_face)
+
+        self.assertEqual(decoy.shape, gray_face.shape)
+        self.assertEqual(decoy.dtype, np.uint8)
+        self.assertFalse(np.array_equal(decoy, gray_face))
+
+        orig_hue_mean = float(cv2.cvtColor(gray_face, cv2.COLOR_BGR2HSV)[:, :, 0].mean())
+        decoy_hue_mean = float(cv2.cvtColor(decoy, cv2.COLOR_BGR2HSV)[:, :, 0].mean())
+        self.assertGreater(abs(decoy_hue_mean - orig_hue_mean), 30.0)
+
+    def test_req_003_make_decoy_image_invalid_image_raises_value_error(self) -> None:
+        """REQ-003 / DES-003: Empty or malformed BGR array raises ValueError."""
+        for bad_img in (
+            np.empty((0, 0, 3), dtype=np.uint8),
+            np.zeros((64, 64), dtype=np.uint8),
+            np.zeros((64, 64, 4), dtype=np.uint8),
+        ):
+            with self.assertRaises(ValueError):
+                image_processor.make_decoy_image(bad_img)
 
 
 if __name__ == "__main__":
