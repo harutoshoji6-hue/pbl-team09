@@ -12,7 +12,7 @@
 
 ## 技術的な制約
 - 言語: Python 3.10 以上
-- 使ってよいライブラリ: OpenCV (opencv-python), NumPy, PyQt5（および Python 標準ライブラリ）
+- 使ってよいライブラリ: OpenCV (opencv-contrib-python), NumPy, PyQt5（および Python 標準ライブラリ）
 - 上記以外のライブラリはインストール・import しない。必要だと考えた場合は理由を示して人間に確認する。
 - テストの実行コマンド: `python -m unittest discover -s tests -v`
 - テスト画像は data/test_images/ に置く。

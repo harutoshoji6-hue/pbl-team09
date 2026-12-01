@@ -1,7 +1,7 @@
 # 設計書: フェイスバスター（Face Buster）
 
-- バージョン: v1.0
-- 対応する要求仕様書: docs/specs/requirements.md v1.1
+- バージョン: v1.1
+- 対応する要求仕様書: docs/specs/requirements.md v1.2
 - 最終更新日: 2026-12-01
 - ステータス: 承認済み
 
@@ -20,16 +20,16 @@ flowchart LR
 ```
 
 - データの流れ（概要）:
-  1. **画像設定時**: `gui_window.py`（担当: 大谷万尋） → `ファイルパス, エフェクト種別` → `image_processor.py`（担当: 荘司悠翔） → `TargetSprites（通常・ダメージ・ニセモノ・ボスの円形RGBA画像配列）` → `gui_window.py`（`QPixmap` に変換して保持）
+  1. **画像設定時**: `gui_window.py`（担当: 大谷万尋） → `ファイルパス, エフェクト種別` → `image_processor.py`（担当: 荘司悠翔） → `TargetSprites（通常・ダメージ・ニセモノ・強敵の円形RGBA画像配列）` → `gui_window.py`（`QPixmap` に変換して保持）
   2. **ゲーム進行時**: `gui_window.py`（担当: 大谷万尋） → `モード, 難易度, tick(), handle_click(x, y)` → `game_engine.py`（担当: 加藤樹） → `ターゲット座標・HP・スコア・コンボ・ハイスコア更新結果` → `gui_window.py`（キャンバス再描画）
   3. **ハイスコア永続化**: `game_engine.py`（担当: 加藤樹） ↔ `JSONデータ` ↔ `data/highscores.json`
 
 ## 2. モジュールと責務
 | モジュール（ファイル） | 責務 | 担当者 | 依存してよいもの |
 |------------------------|------|--------|------------------|
-| `app/image_processor.py` | 日本語パス対応の画像読み込み、OpenCV Haar Cascade による顔検出と正方形切り抜き（非検出時は中央切り抜き）、3種のヒット時ダメージエフェクト加工、HSV色相変換によるニセモノ生成、強調加工＋二重赤枠＋「BOSS」表記によるボス画像生成、円形アルファマスクRGBA変換 | 荘司悠翔 | `cv2`, `numpy`, Python標準ライブラリ（`pathlib`, `dataclasses` 等）※`PyQt5` 禁止 |
-| `app/game_engine.py` | 3段階難易度のパラメータ・得点倍率管理、モグラたたきモード（3×3穴）とシューティングモード（安全領域スポーン・等速移動・外周10px壁のみバウンド）の進行、クリック当たり判定（重なり時の最前面1体優先・ボスHP減少・ニセモノ減点・空振り減点）、スコア・コンボ計算、`data/highscores.json` の読み書き | 加藤樹 | Python標準ライブラリ（`math`, `random`, `json`, `pathlib`, `dataclasses` 等）※`PyQt5`・`cv2` 禁止 |
-| `app/gui_window.py`（および起動エントリ `app/main.py`） | PyQt5 メインウィンドウ（部品①〜⑦）の構築、画像未選択時の開始エラーダイアログ表示、RGBA配列から `QPixmap` への変換、20FPS（50ms `QTimer`）ループ制御、穴・移動ターゲット・ボスHPゲージ・シアン色レーザー（0.25秒）・ダメージ画像（0.4秒）の描画 | 大谷万尋 | `PyQt5`, `numpy`, `app.image_processor`, `app.game_engine`, Python標準ライブラリ |
+| `app/image_processor.py` | 日本語パス対応の画像読み込み、OpenCV Haar Cascade による顔検出と正方形切り抜き（非検出時は中央切り抜き）、3種のヒット時ダメージエフェクト加工、HSV色相変換によるニセモノ生成、強調加工＋二重赤枠＋上部王冠マーク（文字なし）による強敵画像生成、円形アルファマスクRGBA変換 | 荘司悠翔 | `cv2` (`opencv-contrib-python`), `numpy`, Python標準ライブラリ（`pathlib`, `dataclasses` 等）※`PyQt5` 禁止 |
+| `app/game_engine.py` | 3段階難易度のパラメータ・得点倍率管理、モグラたたきモード（3×3穴）とシューティングモード（安全領域スポーン・等速移動・外周10px壁のみバウンド）の進行、クリック当たり判定（重なり時の最前面1体優先・強敵HP減少・ニセモノ減点・空振り減点）、スコア・コンボ計算、`data/highscores.json` の読み書き | 加藤樹 | Python標準ライブラリ（`math`, `random`, `json`, `pathlib`, `dataclasses` 等）※`PyQt5`・`cv2` 禁止 |
+| `app/gui_window.py`（および起動エントリ `app/main.py`） | PyQt5 メインウィンドウ（部品①〜⑦）の構築、画像未選択時の開始エラーダイアログ表示、RGBA配列から `QPixmap` に変換、20FPS（50ms `QTimer`）ループ制御、穴・移動ターゲット・強敵HPゲージ・シアン色レーザー（0.25秒）・ダメージ画像（0.4秒）の描画 | 大谷万尋 | `PyQt5`, `numpy`, `app.image_processor`, `app.game_engine`, Python標準ライブラリ |
 
 ## 3. データ構造
 
@@ -45,14 +45,14 @@ flowchart LR
 - **モード識別子 (`mode`)**: `"whack"`（モグラたたき） / `"shooting"`（シューティング）
 - **難易度識別子 (`difficulty`)**: `"easy"`（初級） / `"normal"`（中級） / `"hard"`（上級）
 - **エフェクト識別子 (`effect_type`)**: `"mosaic"`（モザイク＋赤フラッシュ） / `"warp"`（膨張歪み） / `"edge"`（劇画エッジ化）
-- **ターゲット種別 (`kind`)**: `"normal"`（通常） / `"decoy"`（ニセモノ） / `"boss"`（ボス）
+- **ターゲット種別 (`kind`)**: `"normal"`（通常） / `"decoy"`（ニセモノ） / `"boss"`（強敵 ※内部識別子は `"boss"` を使用）
 - **`TargetSprites`**（`app/image_processor.py` で定義）:
   - `face_detected: bool` — 顔が検出されたか（`False` の場合は中央切り抜き）
   - `cropped_bgr: np.ndarray` — 切り抜き後の基準正方形BGR画像 `(base_size, base_size, 3)`
-  - `normal_rgba: np.ndarray` — 金枠付きの円形通常ターゲットRGBA画像
+  - `normal_rgba: np.ndarray` — 金枠付きの円形通常ターゲットRGBA画像（文字表記なし）
   - `hit_rgba: np.ndarray` — 選択エフェクト適用済みの赤枠付き円形ダメージRGBA画像
-  - `decoy_rgba: np.ndarray` — 青枠付きのHSV色相変換ニセモノRGBA画像
-  - `boss_rgba: np.ndarray` — コントラスト・赤み強調＋二重赤枠＋上部 `"BOSS"` 表記付きの円形ボスRGBA画像
+  - `decoy_rgba: np.ndarray` — 青枠付きのHSV色相変換ニセモノRGBA画像（文字表記なし）
+  - `boss_rgba: np.ndarray` — コントラスト・赤み強調＋二重赤枠＋上部王冠マーク付きの円形強敵RGBA画像（文字表記なし）
 - **`DifficultyParams`**（`app/game_engine.py` で定義、`REQ-007` 表と完全一致）:
   - `score_multiplier: float`（`1.0` / `1.2` / `1.5`）
   - `whack_normal_radius: int`（`65` / `60` / `55`）
@@ -113,7 +113,7 @@ flowchart LR
 - 担当者: 荘司悠翔
 - 対応REQ: REQ-001（AC-001-2, AC-001-3）, NFR-001
 
-### DES-003: 各種ターゲット画像生成関数群（ダメージ・ニセモノ・ボス・スプライト一括生成）
+### DES-003: 各種ターゲット画像生成関数群（ダメージ・ニセモノ・強敵・スプライト一括生成）
 - シグネチャ:
   - `def apply_hit_effect(bgr_img: np.ndarray, effect_type: str) -> np.ndarray:`
   - `def make_decoy_image(bgr_img: np.ndarray) -> np.ndarray:`
@@ -123,8 +123,8 @@ flowchart LR
 - 入力 / 出力:
   - `apply_hit_effect`: `"mosaic"` / `"warp"` / `"edge"` のいずれかを適用した同解像度BGR配列を返す。
   - `make_decoy_image`: HSV色相を `+90`（OpenCV Hue基準）シフトし彩度を強調した青系BGR配列を返す。
-  - `make_boss_image`: コントラスト・赤み強調加工を施した同解像度BGR配列を返す。
-  - `to_circular_rgba`: 円形アルファマスクと枠線（`is_boss=True` の場合は二重赤枠＋上部に `"BOSS"` バッジ描画）を付与した `(H, W, 4)` RGBA配列を返す。
+  - `make_boss_image`: コントラスト・赤み強調加工を施した同解像度BGR配列（強敵用ベース画像）を返す。
+  - `to_circular_rgba`: 円形アルファマスクと枠線（`is_boss=True` の場合は **二重赤枠＋上部に王冠マーク（多角形描画）のみを付与し、文字表記は行わない**）を付与した `(H, W, 4)` RGBA配列を返す。
   - `build_target_sprites`: 元画像1枚から切り抜き〜4種RGBAスプライト生成までを一括実行し `TargetSprites` を返す。
 - 事前条件 / 事後条件: 出力画像の幅・高さは入力（または `out_size`）と一致し、元画像と画素値が変化していること。1280×720画像に対し1.0秒以内に完了すること。
 - 例外: 未知の `effect_type` が渡された場合は `ValueError` を送出する。
@@ -270,7 +270,7 @@ flowchart LR
 | REQ-001（画像読込・顔切抜・未選択エラー） | DES-001, DES-002, DES-003, DES-008 | 読込・顔切抜は `image_processor`、未選択ダイアログは `gui_window` |
 | REQ-002（ダメージ画像処理・0.4秒表示） | DES-003, DES-006, DES-007 | 画像加工は `image_processor`、8tick管理と描画は `game_engine`・`gui_window` |
 | REQ-003（ニセモノ色相変換・-150減点） | DES-003, DES-006 | HSV変換は `image_processor`、減点・コンボリセットは `game_engine` |
-| REQ-004（ボス強調＆BOSS表記・複数HP撃破） | DES-003, DES-006, DES-007 | 二重赤枠＋BOSS表記は `image_processor`、HP管理は `game_engine`、HPバーは `gui_window` |
+| REQ-004（強敵強調＆王冠マーク・複数HP撃破） | DES-003, DES-006, DES-007 | 二重赤枠＋王冠マークは `image_processor`、HP管理は `game_engine`、HPバーは `gui_window` |
 | REQ-005（モグラたたき進行・空振り処理） | DES-006, DES-007, DES-008 | 3×3穴ロジック・スコア・30秒管理は `game_engine` |
 | REQ-006（射撃進行・壁バウンド・最前面判定・レーザー） | DES-006, DES-007, DES-008 | 移動・壁バウンド・重なり逆順判定は `game_engine`、レーザー描画は `gui_window` |
 | REQ-007（3段階難易度パラメータ・得点倍率） | DES-004, DES-006, DES-008 | パラメータ定義と倍率適用は `game_engine` |
@@ -292,3 +292,4 @@ flowchart LR
 | v0.2 | 2026-11-30 | `requirements.md v1.0` に基づき、3モジュール構成・データ構造・公開インタフェース（DES-001〜008）・状態遷移・エラー処理・テスト方針・要求対応表の草案を作成（担当者はDay 3で決定するため空欄） |
 | v0.3 | 2026-11-30 | PR #4 レビュー反映：`GameEngine` の公開属性名（`targets`, `remaining_sec` 等）の統一・明記、シューティング出現寿命（`shooting_duration_sec`・ボス2倍寿命）、1tick1体スポーンとボス同時1体/ニセモノ `上限-1` 制限＆ニセモノ中サイズ固定、`"hit"` 状態中の移動停止を明記 |
 | v1.0 | 2026-12-01 | Day 3 設計レビューにて3モジュールの担当者（①荘司悠翔、②加藤樹、③大谷万尋）を記入し、v1.0（承認済み）として確定 |
+| v1.1 | 2026-12-01 | CR-001反映：呼称を「ボス」から「強敵」に統一（内部識別子は維持）、強敵スプライトの描画を「二重赤枠＋上部王冠マークのみ（文字なし）」に変更、`opencv-contrib-python` を明記 |
