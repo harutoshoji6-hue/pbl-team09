@@ -1,4 +1,4 @@
-"""Image loading and face detection / square cropping module (DES-001, DES-002).
+"""Image loading, face cropping, and target effect generation module (DES-001..003).
 
 This module has no dependency on PyQt5 so it can be unit-tested headlessly (NFR-002).
 """
@@ -22,6 +22,21 @@ CASCADE_PATH: Path = (
 )
 
 _FACE_CROP_MARGIN_SCALE: float = 1.35
+_VALID_EFFECT_TYPES: frozenset[str] = frozenset({"mosaic", "warp", "edge"})
+
+
+def _validate_bgr_image(bgr_img: np.ndarray) -> np.ndarray:
+    """Validate that input is a non-empty 3-channel BGR ndarray and return uint8 view/copy."""
+    if (
+        not isinstance(bgr_img, np.ndarray)
+        or bgr_img.size == 0
+        or bgr_img.ndim != 3
+        or bgr_img.shape[2] != 3
+    ):
+        raise ValueError("bgr_img must be a non-empty 3-channel BGR numpy.ndarray.")
+    if bgr_img.dtype != np.uint8:
+        return bgr_img.astype(np.uint8)
+    return bgr_img
 
 
 @functools.lru_cache(maxsize=4)
@@ -108,19 +123,12 @@ def extract_face_or_center(
     Raises:
         ValueError: If ``bgr_img`` is empty or has an invalid shape, or ``out_size <= 0``.
     """
-    if (
-        not isinstance(bgr_img, np.ndarray)
-        or bgr_img.size == 0
-        or bgr_img.ndim != 3
-        or bgr_img.shape[2] != 3
-    ):
-        raise ValueError("bgr_img must be a non-empty 3-channel BGR numpy.ndarray.")
-
+    img = _validate_bgr_image(bgr_img)
     if isinstance(out_size, bool) or not isinstance(out_size, int) or out_size <= 0:
         raise ValueError("out_size must be a positive integer.")
 
-    img_h, img_w = bgr_img.shape[:2]
-    gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
+    img_h, img_w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     classifier = _load_face_cascade_cached(str(CASCADE_PATH))
     faces = classifier.detectMultiScale(
         gray,
@@ -146,10 +154,109 @@ def extract_face_or_center(
         y1 = (img_h - side) // 2
         detected = False
 
-    crop = bgr_img[y1 : y1 + side, x1 : x1 + side]
+    crop = img[y1 : y1 + side, x1 : x1 + side]
     interpolation = cv2.INTER_AREA if side > out_size else cv2.INTER_LINEAR
     resized = cv2.resize(crop, (out_size, out_size), interpolation=interpolation)
     if resized.dtype != np.uint8:
         resized = resized.astype(np.uint8)
 
     return resized, detected
+
+
+def apply_hit_effect(bgr_img: np.ndarray, effect_type: str) -> np.ndarray:
+    """Apply one of the 3 hit damage effects to a BGR image without mutating the input.
+
+    Args:
+        bgr_img: Input 3-channel BGR image array.
+        effect_type: One of ``"mosaic"`` (mosaic + red flash), ``"warp"`` (radial bulge),
+            or ``"edge"`` (dramatic comic edge).
+
+    Returns:
+        Processed BGR ``np.ndarray`` with the exact same shape and ``dtype=uint8``.
+
+    Raises:
+        ValueError: If ``bgr_img`` is invalid or ``effect_type`` is unknown.
+    """
+    img = _validate_bgr_image(bgr_img)
+    if not isinstance(effect_type, str) or effect_type not in _VALID_EFFECT_TYPES:
+        raise ValueError(f"Unknown effect_type: {effect_type!r}")
+
+    h, w = img.shape[:2]
+
+    if effect_type == "mosaic":
+        block = max(4, min(h, w) // 12)
+        small_w = max(1, w // block)
+        small_h = max(1, h // block)
+        small = cv2.resize(img, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        mosaic = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+        red_overlay = np.zeros_like(mosaic)
+        red_overlay[:, :, 2] = 255
+        result = cv2.addWeighted(mosaic, 0.65, red_overlay, 0.35, 0)
+
+    elif effect_type == "warp":
+        cx = (w - 1) / 2.0
+        cy = (h - 1) / 2.0
+        rx = max(1.0, w / 2.0)
+        ry = max(1.0, h / 2.0)
+        xs = (np.arange(w, dtype=np.float32) - cx) / rx
+        ys = (np.arange(h, dtype=np.float32) - cy) / ry
+        nx, ny = np.meshgrid(xs, ys)
+        radius = np.hypot(nx, ny)
+
+        scale = np.ones_like(radius, dtype=np.float32)
+        inside = (radius > 1e-6) & (radius < 1.0)
+        scale[inside] = np.power(radius[inside], 0.85)
+
+        map_x = (cx + nx * scale * rx).astype(np.float32)
+        map_y = (cy + ny * scale * ry).astype(np.float32)
+        result = cv2.remap(
+            img,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+
+    else:  # effect_type == "edge"
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        high_contrast = cv2.convertScaleAbs(gray, alpha=1.35, beta=-25)
+        toned = ((high_contrast // 64) * 85).astype(np.uint8)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blurred, 45, 120)
+        thick_edges = cv2.dilate(edges, np.ones((2, 2), dtype=np.uint8), iterations=1)
+        toned[thick_edges > 0] = 0
+        result = cv2.cvtColor(toned, cv2.COLOR_GRAY2BGR)
+
+    # Guarantee AC-002-1 pixel change even on degenerate uniform solid-color inputs.
+    if np.array_equal(result, img):
+        result = result.copy()
+        result[:, :, 2] = np.bitwise_xor(result[:, :, 2], np.uint8(0x80))
+
+    return result
+
+
+def make_decoy_image(bgr_img: np.ndarray) -> np.ndarray:
+    """Generate a blue-tinted decoy BGR image by shifting HSV Hue by +90 and boosting saturation.
+
+    Args:
+        bgr_img: Input 3-channel BGR image array.
+
+    Returns:
+        Same-resolution uint8 BGR ``np.ndarray`` shifted in HSV color space.
+
+    Raises:
+        ValueError: If ``bgr_img`` is empty or has an invalid shape.
+    """
+    img = _validate_bgr_image(bgr_img)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = cv2.split(hsv)
+
+    h_shifted = ((h_ch.astype(np.uint16) + 90) % 180).astype(np.uint8)
+    s_boosted = np.clip(s_ch.astype(np.float32) * 1.4 + 90.0, 90.0, 255.0).astype(np.uint8)
+    v_boosted = np.maximum(v_ch, np.uint8(40))
+
+    decoy_hsv = cv2.merge((h_shifted, s_boosted, v_boosted))
+    shifted_bgr = cv2.cvtColor(decoy_hsv, cv2.COLOR_HSV2BGR)
+    blue_tint = np.empty_like(shifted_bgr)
+    blue_tint[:, :] = (255, 110, 0)
+    return cv2.addWeighted(shifted_bgr, 0.82, blue_tint, 0.18, 0)
