@@ -3,10 +3,19 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 import json
 from pathlib import Path
+import random
 import tempfile
 import unittest
 
-from app.game_engine import DifficultyParams, HighScoreStore, get_difficulty_params
+from app.game_engine import (
+    ClickResult,
+    DifficultyParams,
+    GameEngine,
+    HighScoreStore,
+    TargetEntity,
+    WHACK_SLOT_CENTERS,
+    get_difficulty_params,
+)
 
 
 class TestDifficultyParamsReq007(unittest.TestCase):
@@ -165,6 +174,226 @@ class TestHighScoreStoreReq008(unittest.TestCase):
                 store.update_if_higher("puzzle", "easy", 100)
             with self.assertRaises(ValueError):
                 store.update_if_higher("shooting", "unknown", 100)
+
+
+class TestWhackGameEngineReq002To005(unittest.TestCase):
+    """REQ-002〜REQ-005 / DES-006: モグラたたきモード進行・スコア・ボスHP・空振り処理の単体テスト."""
+
+    def _make_engine(self, tmpdir: str, seed: int = 42) -> GameEngine:
+        store = HighScoreStore(Path(tmpdir) / "highscores.json")
+        return GameEngine(rng=random.Random(seed), highscore_store=store)
+
+    def test_req_005_ac_005_1_public_attributes_start_and_spawn_caps(self) -> None:
+        """REQ-005 / AC-005-1 & DES-006: 公開属性・1tick最大1体出現・3x3穴配置・ボス1体/ニセモノ上限-1制限・ボス寿命2倍."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir, seed=7)
+            self.assertEqual(engine.canvas_width, 720)
+            self.assertEqual(engine.canvas_height, 520)
+            self.assertEqual(engine.score, 0)
+            self.assertEqual(engine.combo, 0)
+            self.assertEqual(engine.remaining_sec, 30.0)
+            self.assertFalse(engine.is_playing)
+            self.assertEqual(engine.mode, "whack")
+            self.assertEqual(engine.difficulty, "easy")
+            self.assertEqual(engine.targets, [])
+            self.assertEqual(engine.get_current_highscore(), 0)
+
+            engine.start_game("whack", "normal", duration_sec=30.0)
+            self.assertTrue(engine.is_playing)
+
+            params = get_difficulty_params("normal")
+            normal_ticks = int(round(params.whack_duration_sec / 0.05))  # 22 ticks
+            seen_any_spawn = False
+            prev_ids: set[int] = set()
+
+            for _ in range(120):
+                before_ids = {id(t) for t in engine.targets}
+                engine.tick(0.05)
+                after_ids = {id(t) for t in engine.targets}
+                newly_spawned = [t for t in engine.targets if id(t) in (after_ids - before_ids)]
+                # 1回の tick で新規スポーンは最大1体
+                self.assertLessEqual(len(newly_spawned), 1)
+                for nt in newly_spawned:
+                    seen_any_spawn = True
+                    self.assertIn(nt.slot_index, range(9))
+                    sx, sy = WHACK_SLOT_CENTERS[nt.slot_index]  # type: ignore[index]
+                    self.assertEqual((nt.x, nt.y), (float(sx), float(sy)))
+                    expected_ticks = normal_ticks * 2 if nt.kind == "boss" else normal_ticks
+                    self.assertEqual(nt.remaining_ticks, expected_ticks)
+
+                active = [t for t in engine.targets if t.state == "active"]
+                active_bosses = [t for t in active if t.kind == "boss"]
+                active_decoys = [t for t in active if t.kind == "decoy"]
+                self.assertLessEqual(len(active), params.max_active_whack)
+                self.assertLessEqual(len(active_bosses), 1)
+                self.assertLessEqual(len(active_decoys), params.max_active_whack - 1)
+                prev_ids = after_ids
+
+            self.assertTrue(seen_any_spawn)
+            _ = prev_ids
+
+    def test_req_005_ac_005_2_and_req_002_ac_002_2_normal_hit_combo_and_8tick_display(self) -> None:
+        """REQ-005 (AC-005-2) & REQ-002 (AC-002-2): 通常ヒット時のコンボ上限200・倍率切捨・0.4秒(8tick)固定表示."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+            engine.start_game("whack", "normal")  # 倍率 1.2
+            engine.combo = 9  # 次のヒットで combo=10 -> min(10*20, 200) = 200
+            target = TargetEntity(
+                slot_index=0, x=140.0, y=120.0, vx=0.0, vy=0.0,
+                radius=60, size_tier="large", kind="normal",
+                hp=1, max_hp=1, state="active", remaining_ticks=22,
+            )
+            engine.targets.append(target)
+
+            res = engine.handle_click(140.0, 120.0)
+            self.assertIsInstance(res, ClickResult)
+            self.assertEqual(res.outcome, "hit_normal")
+            # int((100 + 200) * 1.2) = 360
+            self.assertEqual(res.score_delta, 360)
+            self.assertEqual(engine.score, 360)
+            self.assertEqual(engine.combo, 10)
+            self.assertEqual(target.state, "hit")
+            self.assertEqual(target.remaining_ticks, 8)
+            self.assertEqual(target.last_delta_score, 360)
+
+            # コンボ上限200の確認 (combo=11 でも min(220, 200)=200)
+            target2 = TargetEntity(
+                slot_index=1, x=360.0, y=120.0, vx=0.0, vy=0.0,
+                radius=60, size_tier="large", kind="normal",
+                hp=1, max_hp=1, state="active", remaining_ticks=22,
+            )
+            engine.targets.append(target2)
+            res2 = engine.handle_click(360.0, 120.0)
+            self.assertEqual(engine.combo, 11)
+            self.assertEqual(res2.score_delta, 360)
+
+            # 8tick 経過で hit 表示ターゲットが消滅すること (7tick後はまだ残る)
+            engine._rng = random.Random(0)
+            for _ in range(7):
+                engine.tick(0.05)
+            self.assertIn(target, engine.targets)
+            engine.tick(0.05)
+            self.assertNotIn(target, engine.targets)
+
+    def test_req_003_ac_003_2_decoy_hit_deducts_150_clamps_zero_and_resets_combo(self) -> None:
+        """REQ-003 / AC-003-2: ニセモノクリック時に -150点（下限0点）およびコンボ0リセット."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+            engine.start_game("whack", "hard")
+            engine.score = 200
+            engine.combo = 5
+            decoy1 = TargetEntity(
+                slot_index=2, x=580.0, y=120.0, vx=0.0, vy=0.0,
+                radius=55, size_tier="large", kind="decoy",
+                hp=1, max_hp=1, state="active", remaining_ticks=16,
+            )
+            engine.targets.append(decoy1)
+
+            res1 = engine.handle_click(580.0, 120.0)
+            self.assertEqual(res1.outcome, "hit_decoy")
+            self.assertEqual(engine.score, 50)
+            self.assertEqual(engine.combo, 0)
+            self.assertEqual(decoy1.state, "hit")
+            self.assertEqual(decoy1.remaining_ticks, 8)
+
+            # スコア50点の状態でさらにニセモノを叩いても下限0点になること
+            decoy2 = TargetEntity(
+                slot_index=3, x=140.0, y=275.0, vx=0.0, vy=0.0,
+                radius=55, size_tier="large", kind="decoy",
+                hp=1, max_hp=1, state="active", remaining_ticks=16,
+            )
+            engine.targets.append(decoy2)
+            engine.handle_click(140.0, 275.0)
+            self.assertEqual(engine.score, 0)
+
+    def test_req_004_ac_004_2_and_ac_004_3_boss_multi_hp_and_defeat_continues_game(self) -> None:
+        """REQ-004 (AC-004-2, AC-004-3) & AC-005-4: ボス途中ヒットはHP減少のみ、HP0で撃破ボーナス加算・ゲーム継続."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+            engine.start_game("whack", "easy")  # boss_hp=3, 倍率 1.0
+            boss = TargetEntity(
+                slot_index=4, x=360.0, y=275.0, vx=0.0, vy=0.0,
+                radius=80, size_tier="boss", kind="boss",
+                hp=3, max_hp=3, state="active", remaining_ticks=60,
+            )
+            engine.targets.append(boss)
+
+            # 1回目・2回目ヒット: HPが減るだけで消滅せずスコア・コンボも変化しない
+            r1 = engine.handle_click(360.0, 275.0)
+            self.assertEqual(r1.outcome, "hit_boss_damage")
+            self.assertEqual(boss.hp, 2)
+            self.assertEqual(boss.state, "active")
+            self.assertEqual(engine.score, 0)
+            self.assertEqual(engine.combo, 0)
+
+            r2 = engine.handle_click(360.0, 275.0)
+            self.assertEqual(r2.outcome, "hit_boss_damage")
+            self.assertEqual(boss.hp, 1)
+            self.assertEqual(boss.state, "active")
+
+            # 3回目ヒット: HP=0 で撃破 -> combo=1, int((500 + 20) * 1.0) = 520
+            r3 = engine.handle_click(360.0, 275.0)
+            self.assertEqual(r3.outcome, "hit_boss_defeat")
+            self.assertEqual(boss.hp, 0)
+            self.assertEqual(boss.state, "hit")
+            self.assertEqual(boss.remaining_ticks, 8)
+            self.assertEqual(engine.combo, 1)
+            self.assertEqual(engine.score, 520)
+            # ボス撃破後も残り時間0.0秒までゲームが継続すること
+            self.assertTrue(engine.is_playing)
+
+    def test_req_005_ac_005_3_miss_click_penalty_by_difficulty(self) -> None:
+        """REQ-005 / AC-005-3: 空振り時はコンボ0リセット＆初級0点・中級-20点・上級-50点（下限0点）."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+
+            # 初級: 減点0
+            engine.start_game("whack", "easy")
+            engine.score = 100
+            engine.combo = 3
+            res_easy = engine.handle_click(10.0, 10.0)
+            self.assertEqual(res_easy.outcome, "miss")
+            self.assertEqual(engine.score, 100)
+            self.assertEqual(engine.combo, 0)
+
+            # 中級: -20点
+            engine.start_game("whack", "normal")
+            engine.score = 100
+            engine.combo = 4
+            res_norm = engine.handle_click(10.0, 10.0)
+            self.assertEqual(res_norm.outcome, "miss")
+            self.assertEqual(engine.score, 80)
+            self.assertEqual(engine.combo, 0)
+
+            # 上級: -50点（下限0点）
+            engine.start_game("whack", "hard")
+            engine.score = 30
+            engine.combo = 2
+            res_hard = engine.handle_click(10.0, 10.0)
+            self.assertEqual(res_hard.outcome, "miss")
+            self.assertEqual(engine.score, 0)
+            self.assertEqual(engine.combo, 0)
+
+    def test_req_005_ac_005_4_time_up_ends_game_without_time_bonus_and_saves_highscore(self) -> None:
+        """REQ-005 / AC-005-4 & REQ-008: 残り0.0秒で終了し、秒数はスコア換算せずハイスコアを更新すること."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+            engine.start_game("whack", "easy", duration_sec=0.10)
+            engine.score = 450
+
+            engine.tick(0.05)
+            self.assertTrue(engine.is_playing)
+            self.assertAlmostEqual(engine.remaining_sec, 0.05)
+
+            engine.tick(0.05)
+            self.assertFalse(engine.is_playing)
+            self.assertEqual(engine.remaining_sec, 0.0)
+            # 秒数はスコアに換算されない
+            self.assertEqual(engine.score, 450)
+            # ハイスコアに保存される
+            self.assertEqual(engine.get_current_highscore(), 450)
+            # 終了後のクリックは ignored
+            self.assertEqual(engine.handle_click(140.0, 120.0).outcome, "ignored")
 
 
 if __name__ == "__main__":
