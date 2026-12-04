@@ -5,7 +5,18 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from PyQt5.QtGui import QImage, QPixmap
+from PyQt5.QtCore import QPoint, QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import (
+    QCloseEvent,
+    QColor,
+    QFont,
+    QImage,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+)
 from PyQt5.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -17,10 +28,19 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.game_engine import GameEngine
+from app.game_engine import GameEngine, WALL_MARGIN, WHACK_SLOT_CENTERS
 
 CANVAS_WIDTH = 720
 CANVAS_HEIGHT = 520
+
+TIMER_INTERVAL_MS = 50  # 20 FPS
+DT_SEC = 0.05
+
+LASER_COLOR = QColor(0, 255, 255)  # シアン RGB(0, 255, 255)
+LASER_WIDTH = 4
+LASER_DISPLAY_TICKS = 5  # 0.25秒 (@20FPS)
+
+SHOOTING_GRID_STEP = 60
 
 MODE_OPTIONS: list[tuple[str, str]] = [
     ("モグラたたきモード", "whack"),
@@ -65,16 +85,247 @@ def rgba_array_to_qpixmap(rgba: np.ndarray) -> QPixmap:
 
 
 class GameCanvas(QWidget):
-    """ゲームキャンバスウィジェット（部品⑦）。詳細描画は T-008 で実装する。"""
+    """ゲームキャンバスウィジェット（部品⑦ / DES-007）。"""
+
+    clicked = pyqtSignal(float, float)
 
     def __init__(
         self,
+        engine: Any = None,
         width: int = CANVAS_WIDTH,
         height: int = CANVAS_HEIGHT,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.engine = engine
         self.setFixedSize(width, height)
+
+        self._sprites: dict[str, QPixmap | None] = {
+            "normal": None,
+            "hit": None,
+            "decoy": None,
+            "boss": None,
+        }
+        self.laser_target: tuple[float, float] | None = None
+        self.laser_remaining_ticks: int = 0
+
+    def set_sprites(
+        self,
+        normal: QPixmap,
+        hit: QPixmap,
+        decoy: QPixmap,
+        boss: QPixmap,
+    ) -> None:
+        """4種のターゲット QPixmap スプライトを設定して再描画する。"""
+        self._sprites["normal"] = normal
+        self._sprites["hit"] = hit
+        self._sprites["decoy"] = decoy
+        self._sprites["boss"] = boss
+        self.update()
+
+    def trigger_laser(self, target_x: float, target_y: float) -> None:
+        """シューティングモードのレーザー演出を 5 tick (0.25秒) 開始する（AC-006-3）。"""
+        self.laser_target = (float(target_x), float(target_y))
+        self.laser_remaining_ticks = LASER_DISPLAY_TICKS
+        self.update()
+
+    def step_effects(self) -> None:
+        """1 tick 分のキャンバス演出（レーザー寿命）を更新する。"""
+        if self.laser_remaining_ticks > 0:
+            self.laser_remaining_ticks -= 1
+            if self.laser_remaining_ticks <= 0:
+                self.laser_remaining_ticks = 0
+                self.laser_target = None
+
+    def clear_effects(self) -> None:
+        """レーザー等のキャンバス一時演出をクリアする。"""
+        self.laser_remaining_ticks = 0
+        self.laser_target = None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        """左クリック座標を MainWindow へ通知する（DES-007）。"""
+        if event.button() == Qt.LeftButton:
+            pos = event.pos()
+            self.clicked.emit(float(pos.x()), float(pos.y()))
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802, ARG002
+        """モード別背景・ターゲット群（先頭→末尾順）・強敵HPゲージ・レーザーを描画する。"""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        mode = getattr(self.engine, "mode", "whack") if self.engine is not None else "whack"
+        if mode == "shooting":
+            self._draw_shooting_background(painter)
+        else:
+            self._draw_whack_background(painter)
+
+        targets = getattr(self.engine, "targets", []) if self.engine is not None else []
+        for target in targets:
+            self._draw_target(painter, target)
+
+        if (
+            mode == "shooting"
+            and self.laser_remaining_ticks > 0
+            and self.laser_target is not None
+        ):
+            self._draw_laser(painter, self.laser_target)
+
+        painter.end()
+
+    def _draw_whack_background(self, painter: QPainter) -> None:
+        """モグラたたきモードの芝生背景と 3×3 の穴を描画する（REQ-005）。"""
+        painter.fillRect(self.rect(), QColor(46, 92, 50))
+
+        hole_fill = QColor(24, 34, 24)
+        hole_rim_pen = QPen(QColor(95, 138, 98), 3)
+        painter.setPen(hole_rim_pen)
+        painter.setBrush(hole_fill)
+
+        hole_w = 136
+        hole_h = 52
+        for hx, hy in WHACK_SLOT_CENTERS:
+            painter.drawEllipse(
+                QRect(hx - hole_w // 2, hy - hole_h // 2, hole_w, hole_h)
+            )
+
+    def _draw_shooting_background(self, painter: QPainter) -> None:
+        """シューティングモードの暗色背景とグリッド・外周10px境界を描画する（REQ-006）。"""
+        w = self.width()
+        h = self.height()
+        painter.fillRect(self.rect(), QColor(15, 22, 38))
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+
+        grid_pen = QPen(QColor(35, 52, 84), 1)
+        painter.setPen(grid_pen)
+        for x in range(SHOOTING_GRID_STEP, w, SHOOTING_GRID_STEP):
+            painter.drawLine(x, 0, x, h)
+        for y in range(SHOOTING_GRID_STEP, h, SHOOTING_GRID_STEP):
+            painter.drawLine(0, y, w, y)
+
+        border_pen = QPen(QColor(55, 80, 125), 1)
+        painter.setPen(border_pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(
+            WALL_MARGIN,
+            WALL_MARGIN,
+            w - WALL_MARGIN * 2 - 1,
+            h - WALL_MARGIN * 2 - 1,
+        )
+        painter.restore()
+
+    def _select_target_pixmap(self, target: Any) -> QPixmap | None:
+        if target.state == "hit":
+            return self._sprites.get("hit")
+        if target.kind == "boss":
+            return self._sprites.get("boss")
+        if target.kind == "decoy":
+            return self._sprites.get("decoy")
+        return self._sprites.get("normal")
+
+    def _draw_target(self, painter: QPainter, target: Any) -> None:
+        """単一ターゲット本体・active強敵のHPゲージ・hit時の増減スコアを描画する。"""
+        r = int(round(target.radius))
+        cx = int(round(target.x))
+        cy = int(round(target.y))
+        target_rect = QRect(cx - r, cy - r, r * 2, r * 2)
+
+        pixmap = self._select_target_pixmap(target)
+        if pixmap is not None and not pixmap.isNull():
+            painter.drawPixmap(target_rect, pixmap)
+        else:
+            fallback_color = QColor(240, 200, 60)
+            if target.state == "hit":
+                fallback_color = QColor(220, 60, 60)
+            elif target.kind == "decoy":
+                fallback_color = QColor(70, 140, 245)
+            elif target.kind == "boss":
+                fallback_color = QColor(220, 70, 70)
+            painter.setPen(QPen(QColor(255, 255, 255), 2))
+            painter.setBrush(fallback_color)
+            painter.drawEllipse(target_rect)
+
+        # AC-004-2: 強敵が active の間は上部に残りHPゲージを描画
+        if target.kind == "boss" and target.state == "active" and target.max_hp > 0:
+            self._draw_boss_hp_gauge(painter, cx, cy, r, target.hp, target.max_hp)
+
+        # AC-002-2: hit 状態ではダメージ画像とともに獲得/減点スコアを表示
+        if target.state == "hit":
+            self._draw_hit_score_text(painter, cx, cy, r, int(target.last_delta_score))
+
+    def _draw_boss_hp_gauge(
+        self,
+        painter: QPainter,
+        cx: int,
+        cy: int,
+        radius: int,
+        hp: int,
+        max_hp: int,
+    ) -> None:
+        bar_w = max(80, int(round(radius * 1.4)))
+        bar_h = 10
+        bar_x = cx - bar_w // 2
+        bar_y = max(4, cy - radius - bar_h - 6)
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+
+        # 外枠
+        painter.setPen(QPen(QColor(220, 220, 220), 1))
+        painter.setBrush(QColor(40, 40, 40))
+        painter.drawRect(bar_x - 1, bar_y - 1, bar_w + 1, bar_h + 1)
+
+        # 背景（空ゲージ）
+        painter.fillRect(bar_x, bar_y, bar_w, bar_h, QColor(40, 40, 40))
+
+        # 残りHP割合バー
+        ratio = max(0.0, min(1.0, float(hp) / float(max_hp)))
+        fill_w = int(round(bar_w * ratio))
+        if fill_w > 0:
+            painter.fillRect(bar_x, bar_y, fill_w, bar_h, QColor(235, 50, 50))
+
+        painter.restore()
+
+    def _draw_hit_score_text(
+        self,
+        painter: QPainter,
+        cx: int,
+        cy: int,
+        radius: int,
+        delta_score: int,
+    ) -> None:
+        text = f"+{delta_score}" if delta_score >= 0 else str(delta_score)
+        text_rect = QRect(cx - 75, max(2, cy - radius - 28), 150, 24)
+
+        painter.save()
+        font = QFont()
+        font.setPointSize(12)
+        font.setBold(True)
+        painter.setFont(font)
+
+        color = QColor(255, 235, 59) if delta_score >= 0 else QColor(255, 110, 110)
+        painter.setPen(color)
+        painter.drawText(text_rect, Qt.AlignCenter, text)
+        painter.restore()
+
+    def _draw_laser(
+        self,
+        painter: QPainter,
+        laser_target: tuple[float, float],
+    ) -> None:
+        """画面下部中央 (W // 2, H) からクリック座標までシアン色・幅4pxのレーザーを描画する（AC-006-3）。"""
+        origin = QPoint(self.width() // 2, self.height())
+        end = QPoint(int(round(laser_target[0])), int(round(laser_target[1])))
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        pen = QPen(LASER_COLOR, LASER_WIDTH, Qt.SolidLine, Qt.FlatCap)
+        painter.setPen(pen)
+        painter.drawLine(origin, end)
+        painter.restore()
 
 
 class MainWindow(QMainWindow):
@@ -88,6 +339,9 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.engine = engine if engine is not None else GameEngine()
         self.has_loaded_image: bool = False
+
+        self.game_timer = QTimer(self)
+        self.game_timer.setInterval(TIMER_INTERVAL_MS)
 
         self.setWindowTitle("フェイスバスター（Face Buster）")
         self._init_ui()
@@ -148,7 +402,12 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(status_layout)
 
         # ⑦ ゲームキャンバス
-        self.canvas = GameCanvas(CANVAS_WIDTH, CANVAS_HEIGHT, parent=self)
+        self.canvas = GameCanvas(
+            engine=self.engine,
+            width=CANVAS_WIDTH,
+            height=CANVAS_HEIGHT,
+            parent=self,
+        )
         root_layout.addWidget(self.canvas)
 
     def _connect_signals(self) -> None:
@@ -157,6 +416,14 @@ class MainWindow(QMainWindow):
         self.difficulty_combo.currentIndexChanged.connect(
             self.on_mode_or_difficulty_changed
         )
+        self.canvas.clicked.connect(self.on_canvas_clicked)
+        self.game_timer.timeout.connect(self.on_game_tick)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        """ウィンドウ終了時にゲームループタイマーを確実に停止する。"""
+        if self.game_timer.isActive():
+            self.game_timer.stop()
+        super().closeEvent(event)
 
     def current_mode(self) -> str:
         """現在選択されているモード識別子（'whack' / 'shooting'）を返す。"""
@@ -171,18 +438,45 @@ class MainWindow(QMainWindow):
         return str(self.effect_combo.currentData())
 
     def on_start_clicked(self) -> None:
-        """⑤「ゲーム開始！」押下時のハンドラ（AC-001-4）。"""
+        """⑤「ゲーム開始！」押下時のハンドラ（AC-001-4, NFR-001-2）。"""
         if not self.has_loaded_image:
             QMessageBox.warning(self, "画像未選択", "画像を選択してください")
             return
 
+        self.canvas.clear_effects()
         self.engine.start_game(self.current_mode(), self.current_difficulty())
+        self.game_timer.start(TIMER_INTERVAL_MS)
         self.update_status_bar()
+        self.canvas.update()
 
     def on_mode_or_difficulty_changed(self) -> None:
         """②モード・③難易度切替時のリセットおよびハイスコア更新ハンドラ（REQ-007, REQ-008）。"""
+        if self.game_timer.isActive():
+            self.game_timer.stop()
+        self.canvas.clear_effects()
         self.engine.reset(self.current_mode(), self.current_difficulty())
         self.update_status_bar()
+        self.canvas.update()
+
+    def on_canvas_clicked(self, x: float, y: float) -> None:
+        """⑦キャンバス左クリック時の当たり判定・レーザー発射・表示更新ハンドラ（DES-007）。"""
+        if not self.engine.is_playing:
+            return
+
+        if self.engine.mode == "shooting":
+            self.canvas.trigger_laser(x, y)
+
+        self.engine.handle_click(x, y)
+        self.update_status_bar()
+        self.canvas.update()
+
+    def on_game_tick(self) -> None:
+        """20FPS (50ms) ごとのゲーム状態・演出更新ハンドラ（NFR-001-2）。"""
+        self.engine.tick(DT_SEC)
+        self.canvas.step_effects()
+        self.update_status_bar()
+        if not self.engine.is_playing and self.game_timer.isActive():
+            self.game_timer.stop()
         self.canvas.update()
 
     def update_status_bar(self) -> None:
