@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,7 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -29,6 +31,7 @@ from PyQt5.QtWidgets import (
 )
 
 from app.game_engine import GameEngine, WALL_MARGIN, WHACK_SLOT_CENTERS
+from app.image_processor import TargetSprites, build_target_sprites, load_image
 
 CANVAS_WIDTH = 720
 CANVAS_HEIGHT = 520
@@ -41,6 +44,8 @@ LASER_WIDTH = 4
 LASER_DISPLAY_TICKS = 5  # 0.25秒 (@20FPS)
 
 SHOOTING_GRID_STEP = 60
+
+IMAGE_FILE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"
 
 MODE_OPTIONS: list[tuple[str, str]] = [
     ("モグラたたきモード", "whack"),
@@ -339,6 +344,7 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.engine = engine if engine is not None else GameEngine()
         self.has_loaded_image: bool = False
+        self._loaded_bgr: np.ndarray | None = None
 
         self.game_timer = QTimer(self)
         self.game_timer.setInterval(TIMER_INTERVAL_MS)
@@ -411,11 +417,13 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(self.canvas)
 
     def _connect_signals(self) -> None:
+        self.load_image_button.clicked.connect(self.on_load_image_clicked)
         self.start_button.clicked.connect(self.on_start_clicked)
         self.mode_combo.currentIndexChanged.connect(self.on_mode_or_difficulty_changed)
         self.difficulty_combo.currentIndexChanged.connect(
             self.on_mode_or_difficulty_changed
         )
+        self.effect_combo.currentIndexChanged.connect(self.on_effect_changed)
         self.canvas.clicked.connect(self.on_canvas_clicked)
         self.game_timer.timeout.connect(self.on_game_tick)
 
@@ -436,6 +444,67 @@ class MainWindow(QMainWindow):
     def current_effect(self) -> str:
         """現在選択されているヒットエフェクト識別子（'mosaic' / 'warp' / 'edge'）を返す。"""
         return str(self.effect_combo.currentData())
+
+    def _apply_target_sprites(self, sprites: TargetSprites) -> None:
+        """TargetSprites の RGBA 配列群を QPixmap に変換してキャンバスへ反映する。"""
+        self.canvas.set_sprites(
+            normal=rgba_array_to_qpixmap(sprites.normal_rgba),
+            hit=rgba_array_to_qpixmap(sprites.hit_rgba),
+            decoy=rgba_array_to_qpixmap(sprites.decoy_rgba),
+            boss=rgba_array_to_qpixmap(sprites.boss_rgba),
+        )
+
+    def on_load_image_clicked(self) -> None:
+        """①「画像を貼り付ける」ボタン押下時にファイル選択ダイアログを開く（REQ-001 / DES-008）。"""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "ターゲット画像を選択",
+            "",
+            IMAGE_FILE_FILTER,
+        )
+        if not file_path:
+            return
+        self.load_target_image(file_path)
+
+    def load_target_image(self, file_path: str | Path) -> bool:
+        """指定パスの画像を読み込んで4種スプライトを生成・設定する（ValueError時は警告復帰）。"""
+        try:
+            bgr_img = load_image(file_path)
+            sprites = build_target_sprites(bgr_img, effect_type=self.current_effect())
+        except ValueError as exc:
+            QMessageBox.warning(
+                self,
+                "画像読み込みエラー",
+                f"画像を読み込めませんでした。\n{exc}",
+            )
+            return False
+
+        if self.game_timer.isActive() or getattr(self.engine, "is_playing", False):
+            self.game_timer.stop()
+            self.canvas.clear_effects()
+            self.engine.reset(self.current_mode(), self.current_difficulty())
+            self.update_status_bar()
+
+        self._loaded_bgr = bgr_img
+        self.has_loaded_image = True
+        self._apply_target_sprites(sprites)
+
+        if sprites.face_detected:
+            self.status_label.setText("画像状態: 顔を自動検出して切り抜きました！")
+        else:
+            self.status_label.setText("画像状態: 画像中央を切り抜きました")
+
+        return True
+
+    def on_effect_changed(self) -> None:
+        """④ヒット画像処理プルダウン変更時に読み込み済み画像からスプライトを再生成する（DES-008）。"""
+        if not self.has_loaded_image or self._loaded_bgr is None:
+            return
+        sprites = build_target_sprites(
+            self._loaded_bgr,
+            effect_type=self.current_effect(),
+        )
+        self._apply_target_sprites(sprites)
 
     def on_start_clicked(self) -> None:
         """⑤「ゲーム開始！」押下時のハンドラ（AC-001-4, NFR-001-2）。"""
