@@ -729,6 +729,267 @@ class TestGameCanvasRender(unittest.TestCase):
         self.assertIn("1500", self.window.highscore_label.text())
 
 
+class TestAppEntryAndWiring(unittest.TestCase):
+    """T-009: app/main.py 起動・画像読込（正常/非顔/ValueError復帰）・エフェクト切替・GameEngine 実連携のテスト。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            from PyQt5.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            cls.app = app if app is not None else QApplication([])
+
+    def setUp(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) != "1":
+            return
+        import random
+        from app.gui_window import MainWindow
+
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.highscore_path = Path(self.tmp_dir.name) / "highscores.json"
+        self.store = HighScoreStore(self.highscore_path)
+        self.engine = GameEngine(rng=random.Random(7), highscore_store=self.store)
+        self.window = MainWindow(engine=self.engine)
+
+    def tearDown(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            if hasattr(self, "window"):
+                self.window.game_timer.stop()
+                self.window.close()
+            if hasattr(self, "tmp_dir"):
+                self.tmp_dir.cleanup()
+
+    @_isolated_qt_test
+    def test_req_001_nfr_002_main_entry_launches_and_shows_window(self) -> None:
+        """REQ-001, NFR-002 (DES-008): app.main.main() が MainWindow を生成・表示してイベントループを開始すること。"""
+        from PyQt5.QtWidgets import QApplication
+        from app.gui_window import MainWindow
+        import app.main as app_main
+
+        shown_windows: list[MainWindow] = []
+        orig_show = MainWindow.show
+
+        def _spy_show(win: MainWindow) -> None:
+            shown_windows.append(win)
+            orig_show(win)
+
+        with (
+            patch.object(MainWindow, "show", _spy_show),
+            patch.object(QApplication, "exec_", return_value=0) as mock_exec,
+        ):
+            ret = app_main.main()
+            self.assertIsNone(ret)
+            self.assertEqual(len(shown_windows), 1)
+            mock_exec.assert_called_once()
+            shown_windows[0].close()
+
+    @_isolated_qt_test
+    def test_req_001_ac_001_1_ac_001_2_load_face_image_via_dialog_sets_sprites_and_status(self) -> None:
+        """REQ-001 (AC-001-1, AC-001-2): ①で顔画像（日本語パス含む）を選択すると4種スプライト生成・顔検出ステータス更新・has_loaded_image=True になること。"""
+        import shutil
+
+        src_face = _REPO_ROOT / "data" / "test_images" / "faces" / "face_01.png"
+        jp_face = Path(self.tmp_dir.name) / "ターゲット顔画像.png"
+        shutil.copyfile(src_face, jp_face)
+
+        with patch(
+            "app.gui_window.QFileDialog.getOpenFileName",
+            return_value=(str(jp_face), "Images (*)"),
+        ):
+            self.window.load_image_button.click()
+
+        self.assertTrue(self.window.has_loaded_image)
+        self.assertIn("顔", self.window.status_label.text())
+        for key in ("normal", "hit", "decoy", "boss"):
+            pix = self.window.canvas._sprites[key]
+            self.assertIsNotNone(pix)
+            assert pix is not None
+            self.assertFalse(pix.isNull())
+            self.assertEqual((pix.width(), pix.height()), (160, 160))
+
+    @_isolated_qt_test
+    def test_req_001_ac_001_3_load_non_face_image_sets_center_crop_status(self) -> None:
+        """REQ-001 (AC-001-3): ①で非顔画像を選択したとき、エラーにならず中央切り抜きステータスとスプライトが設定されること。"""
+        non_face = _REPO_ROOT / "data" / "test_images" / "non_faces" / "non_face_01.png"
+
+        with patch(
+            "app.gui_window.QFileDialog.getOpenFileName",
+            return_value=(str(non_face), "Images (*)"),
+        ):
+            self.window.load_image_button.click()
+
+        self.assertTrue(self.window.has_loaded_image)
+        self.assertIn("画像中央を切り抜きました", self.window.status_label.text())
+        self.assertIsNotNone(self.window.canvas._sprites["normal"])
+
+    @_isolated_qt_test
+    def test_req_001_ac_001_4_invalid_file_shows_warning_and_preserves_state(self) -> None:
+        """REQ-001 (AC-001-4), DES-008: 破損ファイル・非画像選択時に警告ダイアログを表示し、クラッシュせず元の状態を維持すること。"""
+        bad_file = Path(self.tmp_dir.name) / "broken_image.png"
+        bad_file.write_bytes(b"not_a_valid_image_binary")
+
+        # キャンセル時（空文字列）は何も起きず初期状態を維持
+        with (
+            patch("app.gui_window.QFileDialog.getOpenFileName", return_value=("", "")),
+            patch("app.gui_window.QMessageBox.warning") as mock_warn_cancel,
+        ):
+            self.window.load_image_button.click()
+            mock_warn_cancel.assert_not_called()
+        self.assertFalse(self.window.has_loaded_image)
+
+        # INIT 状態で破損ファイルを選択 -> 警告表示＆has_loaded_image=False のまま維持
+        with (
+            patch(
+                "app.gui_window.QFileDialog.getOpenFileName",
+                return_value=(str(bad_file), "Images (*)"),
+            ),
+            patch("app.gui_window.QMessageBox.warning") as mock_warn_init,
+        ):
+            self.window.load_image_button.click()
+            mock_warn_init.assert_called_once()
+        self.assertFalse(self.window.has_loaded_image)
+
+        # READY 状態（有効画像読込済み）で破損ファイルを選択 -> 警告表示＆READY状態・既存スプライト維持
+        valid_face = _REPO_ROOT / "data" / "test_images" / "faces" / "face_01.png"
+        with patch(
+            "app.gui_window.QFileDialog.getOpenFileName",
+            return_value=(str(valid_face), "Images (*)"),
+        ):
+            self.window.load_image_button.click()
+        self.assertTrue(self.window.has_loaded_image)
+        prev_status = self.window.status_label.text()
+        prev_normal_pix = self.window.canvas._sprites["normal"]
+
+        with (
+            patch(
+                "app.gui_window.QFileDialog.getOpenFileName",
+                return_value=(str(bad_file), "Images (*)"),
+            ),
+            patch("app.gui_window.QMessageBox.warning") as mock_warn_ready,
+        ):
+            self.window.load_image_button.click()
+            mock_warn_ready.assert_called_once()
+
+        self.assertTrue(self.window.has_loaded_image)
+        self.assertEqual(self.window.status_label.text(), prev_status)
+        self.assertIs(self.window.canvas._sprites["normal"], prev_normal_pix)
+
+    @_isolated_qt_test
+    def test_req_002_ac_002_1_effect_combo_change_regenerates_hit_sprite(self) -> None:
+        """REQ-002 (AC-002-1), DES-008: ④ヒット処理プルダウン変更時に読み込み済み画像から hit スプライトが再生成されること。"""
+        from PyQt5.QtGui import QImage
+
+        # 画像未読込状態で切り替えてもエラーにならない
+        self.window.effect_combo.setCurrentIndex(1)
+        self.window.effect_combo.setCurrentIndex(0)
+
+        face_path = _REPO_ROOT / "data" / "test_images" / "faces" / "face_01.png"
+        with patch(
+            "app.gui_window.QFileDialog.getOpenFileName",
+            return_value=(str(face_path), "Images (*)"),
+        ):
+            self.window.load_image_button.click()
+
+        def _hit_bytes() -> bytes:
+            pix = self.window.canvas._sprites["hit"]
+            assert pix is not None
+            qimg = pix.toImage().convertToFormat(QImage.Format_RGBA8888)
+            ptr = qimg.bits()
+            ptr.setsize(qimg.byteCount())
+            return bytes(ptr)
+
+        mosaic_bytes = _hit_bytes()
+
+        self.window.effect_combo.setCurrentIndex(1)  # "warp"
+        warp_bytes = _hit_bytes()
+        self.assertNotEqual(mosaic_bytes, warp_bytes)
+
+        self.window.effect_combo.setCurrentIndex(2)  # "edge"
+        edge_bytes = _hit_bytes()
+        self.assertNotEqual(warp_bytes, edge_bytes)
+        self.assertNotEqual(mosaic_bytes, edge_bytes)
+
+        # プレイ中（M-04）に④ヒット処理を切り替えてもゲームが停止・リセットされないことを確認
+        self.window.start_button.click()
+        self.assertTrue(self.engine.is_playing)
+        self.assertTrue(self.window.game_timer.isActive())
+        self.engine.score = 300
+        self.window.effect_combo.setCurrentIndex(0)  # "mosaic"
+        self.assertTrue(self.engine.is_playing)
+        self.assertTrue(self.window.game_timer.isActive())
+        self.assertEqual(self.engine.score, 300)
+        self.assertEqual(_hit_bytes(), mosaic_bytes)
+
+        # プレイ中に①で新しい有効画像を読み込んだ場合はタイマー停止・リセットして待機中に戻ることを確認
+        face2_path = _REPO_ROOT / "data" / "test_images" / "faces" / "face_02.png"
+        with patch(
+            "app.gui_window.QFileDialog.getOpenFileName",
+            return_value=(str(face2_path), "Images (*)"),
+        ):
+            self.window.load_image_button.click()
+        self.assertFalse(self.engine.is_playing)
+        self.assertFalse(self.window.game_timer.isActive())
+        self.assertEqual(self.engine.score, 0)
+
+    @_isolated_qt_test
+    def test_req_001_to_req_008_end_to_end_real_engine_wiring(self) -> None:
+        """REQ-001〜REQ-008, DES-007, DES-008: 画像読込→開始→出現ターゲットのクリック撃破→時間終了＆ハイスコア保存まで実連携が動作すること。"""
+        from PyQt5.QtCore import QEvent, QPoint, Qt
+        from PyQt5.QtGui import QMouseEvent
+        from PyQt5.QtWidgets import QApplication
+
+        face_path = _REPO_ROOT / "data" / "test_images" / "faces" / "face_01.png"
+        with patch(
+            "app.gui_window.QFileDialog.getOpenFileName",
+            return_value=(str(face_path), "Images (*)"),
+        ):
+            self.window.load_image_button.click()
+
+        self.window.start_button.click()
+        self.window.game_timer.stop()
+        self.assertTrue(self.engine.is_playing)
+
+        # 通常ターゲットが1体以上出現するまで tick を進める
+        normal_target = None
+        for _ in range(100):
+            self.window.on_game_tick()
+            for t in reversed(self.engine.targets):
+                if t.state == "active" and t.kind == "normal":
+                    normal_target = t
+                    break
+            if normal_target is not None:
+                break
+
+        self.assertIsNotNone(normal_target, "Expected a normal target to spawn")
+        assert normal_target is not None
+
+        click_ev = QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPoint(int(round(normal_target.x)), int(round(normal_target.y))),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(self.window.canvas, click_ev)
+
+        self.assertEqual(normal_target.state, "hit")
+        self.assertEqual(normal_target.remaining_ticks, 8)
+        self.assertGreater(self.engine.score, 0)
+        self.assertIn(str(self.engine.score), self.window.score_label.text())
+        final_score = self.engine.score
+
+        # 残り時間を 0.05 秒にして1 tick 進めるとゲーム終了＆ハイスコア JSON へ保存される
+        self.engine.remaining_sec = 0.05
+        self.window.game_timer.start(50)
+        self.window.on_game_tick()
+
+        self.assertFalse(self.engine.is_playing)
+        self.assertFalse(self.window.game_timer.isActive())
+        self.assertEqual(self.store.get("whack", "easy"), final_score)
+        self.assertTrue(self.highscore_path.is_file())
+
+
 def _run_worker_loop() -> None:
     """サブプロセス側のリクエスト処理ループ。"""
     initialized_classes: dict[str, type[unittest.TestCase]] = {}
