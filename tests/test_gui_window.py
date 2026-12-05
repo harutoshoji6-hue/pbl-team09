@@ -1,4 +1,4 @@
-"""tests/test_gui_window.py — MainWindow (DES-008 / T-007) の単体テスト。
+"""tests/test_gui_window.py — MainWindow / GameCanvas (DES-007, DES-008 / T-007, T-008) の単体テスト。
 
 `unittest discover` 実行時に同一プロセス内の後続テスト（`tests/test_image_processor.py` の
 `PyQt5` 非依存検証）へ `sys.modules["PyQt5"]` が波及しないよう、親プロセスでは `PyQt5` を
@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from app.game_engine import GameEngine, HighScoreStore
+from app.game_engine import GameEngine, HighScoreStore, TargetEntity, WHACK_SLOT_CENTERS
 
 _WORKER_ENV_FLAG = "_FACE_BUSTER_GUI_WORKER"
 _RESULT_PREFIX = "__GUI_TEST_RESULT__:"
@@ -149,6 +149,24 @@ def _make_mock_engine(highscores: dict[tuple[str, str], int] | None = None) -> M
     engine.start_game.side_effect = _start_game
     engine.get_current_highscore.side_effect = _get_current_highscore
     return engine
+
+
+def _make_solid_pixmap(r: int, g: int, b: int, size: int = 160) -> Any:
+    """テスト用の単色不透明 QPixmap を作成する（ワーカー内専用）。"""
+    from app.gui_window import rgba_array_to_qpixmap
+
+    arr = np.zeros((size, size, 4), dtype=np.uint8)
+    arr[:, :] = [r, g, b, 255]
+    return rgba_array_to_qpixmap(arr)
+
+
+def _render_widget_to_qimage(widget: Any) -> Any:
+    """QWidget を QImage (RGB32) にオフスクリーン描画して返す（ワーカー内専用）。"""
+    from PyQt5.QtGui import QImage
+
+    img = QImage(widget.width(), widget.height(), QImage.Format_RGB32)
+    widget.render(img)
+    return img
 
 
 class TestMainWindowUI(unittest.TestCase):
@@ -373,6 +391,342 @@ class TestMainWindowUI(unittest.TestCase):
                 self.assertIn("2400", win.highscore_label.text())
             finally:
                 win.close()
+
+
+class TestGameCanvasRender(unittest.TestCase):
+    """T-008: GameCanvas の描画（3x3穴・射撃グリッド・描画順・強敵HPゲージ・ダメージ表示・レーザー）および20FPSタイマー制御のテスト。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            from PyQt5.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            cls.app = app if app is not None else QApplication([])
+
+    def setUp(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) != "1":
+            return
+        from app.gui_window import MainWindow
+
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        store = HighScoreStore(Path(self.tmp_dir.name) / "highscores.json")
+        self.engine = GameEngine(highscore_store=store)
+        self.window = MainWindow(engine=self.engine)
+        self.window.has_loaded_image = True
+
+        self.window.canvas.set_sprites(
+            normal=_make_solid_pixmap(0, 220, 0),
+            hit=_make_solid_pixmap(255, 40, 40),
+            decoy=_make_solid_pixmap(30, 80, 255),
+            boss=_make_solid_pixmap(200, 0, 200),
+        )
+
+    def tearDown(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            if hasattr(self, "window"):
+                self.window.game_timer.stop()
+                self.window.close()
+            if hasattr(self, "tmp_dir"):
+                self.tmp_dir.cleanup()
+
+    @_isolated_qt_test
+    def test_req_005_whack_canvas_renders_3x3_holes(self) -> None:
+        """REQ-005, DES-007: モグラたたきモードで3x3の9箇所の穴が背景と異なる色で描画されること。"""
+        self.engine.reset("whack", "easy")
+        img = _render_widget_to_qimage(self.window.canvas)
+
+        bg = img.pixelColor(20, 20)
+        bg_rgb = (bg.red(), bg.green(), bg.blue())
+
+        for hx, hy in WHACK_SLOT_CENTERS:
+            hole_c = img.pixelColor(hx, hy)
+            hole_rgb = (hole_c.red(), hole_c.green(), hole_c.blue())
+            self.assertNotEqual(
+                hole_rgb,
+                bg_rgb,
+                f"Expected hole at ({hx}, {hy}) to differ from lawn background",
+            )
+
+    @_isolated_qt_test
+    def test_req_006_shooting_canvas_renders_grid(self) -> None:
+        """REQ-006, DES-007: シューティングモードで背景と射撃場グリッド線が描画されること。"""
+        img_whack = _render_widget_to_qimage(self.window.canvas)
+        whack_bg = img_whack.pixelColor(25, 25)
+
+        self.window.mode_combo.setCurrentIndex(1)  # "shooting"
+        img_shoot = _render_widget_to_qimage(self.window.canvas)
+        shoot_cell = img_shoot.pixelColor(25, 25)
+
+        self.assertNotEqual(
+            (whack_bg.red(), whack_bg.green(), whack_bg.blue()),
+            (shoot_cell.red(), shoot_cell.green(), shoot_cell.blue()),
+        )
+
+        # キャンバス内部に背景セル色と異なるグリッド線ピクセルが存在することを確認
+        cell_rgb = (shoot_cell.red(), shoot_cell.green(), shoot_cell.blue())
+        found_grid_line = any(
+            (
+                img_shoot.pixelColor(x, 100).red(),
+                img_shoot.pixelColor(x, 100).green(),
+                img_shoot.pixelColor(x, 100).blue(),
+            )
+            != cell_rgb
+            for x in range(20, 700)
+        )
+        self.assertTrue(found_grid_line, "Expected shooting grid lines to be rendered")
+
+    @_isolated_qt_test
+    def test_req_006_ac_006_2_targets_drawn_front_to_back_order(self) -> None:
+        """REQ-006 (AC-006-2), DES-007: engine.targets の先頭→末尾順に描画され、重なり時は末尾が最前面に表示されること。"""
+        self.engine.start_game("shooting", "easy")
+        self.window.game_timer.stop()
+
+        decoy_entity = TargetEntity(
+            slot_index=None,
+            x=300.0,
+            y=250.0,
+            vx=0.0,
+            vy=0.0,
+            radius=50,
+            size_tier="medium",
+            kind="decoy",
+            hp=1,
+            max_hp=1,
+            state="active",
+            remaining_ticks=40,
+        )
+        normal_entity = TargetEntity(
+            slot_index=None,
+            x=300.0,
+            y=250.0,
+            vx=0.0,
+            vy=0.0,
+            radius=50,
+            size_tier="medium",
+            kind="normal",
+            hp=1,
+            max_hp=1,
+            state="active",
+            remaining_ticks=40,
+        )
+
+        # decoy(先頭=奥) → normal(末尾=最前面)
+        self.engine.targets = [decoy_entity, normal_entity]
+        img1 = _render_widget_to_qimage(self.window.canvas)
+        c1 = img1.pixelColor(300, 250)
+        self.assertEqual((c1.red(), c1.green(), c1.blue()), (0, 220, 0))
+
+        # normal(先頭=奥) → decoy(末尾=最前面)
+        self.engine.targets = [normal_entity, decoy_entity]
+        img2 = _render_widget_to_qimage(self.window.canvas)
+        c2 = img2.pixelColor(300, 250)
+        self.assertEqual((c2.red(), c2.green(), c2.blue()), (30, 80, 255))
+
+    @_isolated_qt_test
+    def test_req_004_ac_004_2_active_boss_draws_hp_gauge_and_updates_on_damage(self) -> None:
+        """REQ-004 (AC-004-2), DES-007: active な強敵の上部に残りHPゲージが描画され、HP減少でゲージ表示が減少すること。"""
+        self.engine.start_game("shooting", "normal")
+        self.window.game_timer.stop()
+
+        boss = TargetEntity(
+            slot_index=None,
+            x=360.0,
+            y=260.0,
+            vx=0.0,
+            vy=0.0,
+            radius=75,
+            size_tier="boss",
+            kind="boss",
+            hp=4,
+            max_hp=4,
+            state="active",
+            remaining_ticks=80,
+        )
+        self.engine.targets = [boss]
+
+        img_full = _render_widget_to_qimage(self.window.canvas)
+        gauge_y = int(round(boss.y - boss.radius - 11))
+        left_full = img_full.pixelColor(360 - 30, gauge_y)
+        right_full = img_full.pixelColor(360 + 30, gauge_y)
+        self.assertGreater(left_full.red(), 180)
+        self.assertGreater(right_full.red(), 180)
+
+        # HPを 1/4 に減らすと右側は空ゲージ色に変化し、左側は赤系のまま残る
+        boss.hp = 1
+        img_damaged = _render_widget_to_qimage(self.window.canvas)
+        left_dmg = img_damaged.pixelColor(360 - 40, gauge_y)
+        right_dmg = img_damaged.pixelColor(360 + 30, gauge_y)
+        self.assertGreater(left_dmg.red(), 180)
+        self.assertLess(right_dmg.red(), 100)
+
+    @_isolated_qt_test
+    def test_req_002_ac_002_2_hit_target_renders_hit_sprite_and_delta_score_text(self) -> None:
+        """REQ-002 (AC-002-2), DES-007: hit 状態のターゲットにダメージ画像とスコア増減テキスト（+120 / -150）が描画されること。"""
+        from PyQt5.QtGui import QPainter
+
+        self.engine.start_game("whack", "easy")
+        self.window.game_timer.stop()
+
+        hit_normal = TargetEntity(
+            slot_index=0,
+            x=140.0,
+            y=120.0,
+            vx=0.0,
+            vy=0.0,
+            radius=65,
+            size_tier="large",
+            kind="normal",
+            hp=0,
+            max_hp=1,
+            state="hit",
+            remaining_ticks=8,
+            last_delta_score=120,
+        )
+        hit_decoy = TargetEntity(
+            slot_index=1,
+            x=360.0,
+            y=120.0,
+            vx=0.0,
+            vy=0.0,
+            radius=65,
+            size_tier="large",
+            kind="decoy",
+            hp=0,
+            max_hp=1,
+            state="hit",
+            remaining_ticks=8,
+            last_delta_score=-150,
+        )
+        self.engine.targets = [hit_normal, hit_decoy]
+
+        drawn_texts: list[str] = []
+        orig_draw_text = QPainter.drawText
+
+        def _spy_draw_text(painter: QPainter, *args: Any, **kwargs: Any) -> Any:
+            for arg in args:
+                if isinstance(arg, str):
+                    drawn_texts.append(arg)
+            return orig_draw_text(painter, *args, **kwargs)
+
+        with patch.object(QPainter, "drawText", _spy_draw_text):
+            img = _render_widget_to_qimage(self.window.canvas)
+
+        # hit スプライト色 (255, 40, 40) が描画されていること
+        center_px = img.pixelColor(140, 145)
+        self.assertEqual((center_px.red(), center_px.green(), center_px.blue()), (255, 40, 40))
+
+        self.assertIn("+120", drawn_texts)
+        self.assertIn("-150", drawn_texts)
+
+    @_isolated_qt_test
+    def test_req_006_ac_006_3_shooting_click_renders_cyan_laser_4px_for_5_ticks(self) -> None:
+        """REQ-006 (AC-006-3), DES-007: 射撃モード左クリックで下部中央からクリック位置へシアン色RGB(0,255,255)・幅4pxのレーザーを5tick描画すること。"""
+        from PyQt5.QtCore import QEvent, QPoint, Qt
+        from PyQt5.QtGui import QMouseEvent
+        from PyQt5.QtWidgets import QApplication
+
+        self.window.mode_combo.setCurrentIndex(1)  # "shooting"
+
+        # 待機中（is_playing == False）の左クリックではレーザーが出ないことを確認
+        idle_left_press = QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPoint(360, 200),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        self.assertFalse(self.engine.is_playing)
+        QApplication.sendEvent(self.window.canvas, idle_left_press)
+        self.assertEqual(self.window.canvas.laser_remaining_ticks, 0)
+
+        self.window.start_button.click()
+        self.window.game_timer.stop()
+        self.engine.targets.clear()
+
+        # 右クリックではレーザーが出ないことを確認
+        right_press = QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPoint(360, 200),
+            Qt.RightButton,
+            Qt.RightButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(self.window.canvas, right_press)
+        self.assertEqual(self.window.canvas.laser_remaining_ticks, 0)
+
+        # 左クリック (360, 200) -> 画面下中央 (360, 520) から垂直レーザー発射
+        left_press = QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPoint(360, 200),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(self.window.canvas, left_press)
+        self.assertEqual(self.window.canvas.laser_remaining_ticks, 5)
+
+        img = _render_widget_to_qimage(self.window.canvas)
+        cyan_xs = [
+            x
+            for x in range(350, 370)
+            if (
+                img.pixelColor(x, 350).red(),
+                img.pixelColor(x, 350).green(),
+                img.pixelColor(x, 350).blue(),
+            )
+            == (0, 255, 255)
+        ]
+        self.assertEqual(len(cyan_xs), 4, f"Expected 4px wide cyan laser, got xs={cyan_xs}")
+
+        # 4 tick 経過時点ではまだ残り 1 tick なので描画継続
+        for _ in range(4):
+            self.engine.targets.clear()
+            self.window.on_game_tick()
+        self.assertEqual(self.window.canvas.laser_remaining_ticks, 1)
+        img_tick4 = _render_widget_to_qimage(self.window.canvas)
+        px_tick4 = img_tick4.pixelColor(cyan_xs[0], 350)
+        self.assertEqual((px_tick4.red(), px_tick4.green(), px_tick4.blue()), (0, 255, 255))
+
+        # 5 tick 目で 0 になり消滅
+        self.engine.targets.clear()
+        self.window.on_game_tick()
+        self.assertEqual(self.window.canvas.laser_remaining_ticks, 0)
+        img_tick5 = _render_widget_to_qimage(self.window.canvas)
+        px_tick5 = img_tick5.pixelColor(cyan_xs[0], 350)
+        self.assertNotEqual((px_tick5.red(), px_tick5.green(), px_tick5.blue()), (0, 255, 255))
+
+    @_isolated_qt_test
+    def test_nfr_001_2_timer_50ms_loop_starts_ticks_and_stops_on_reset_or_timeup(self) -> None:
+        """NFR-001 (NFR-001-2), REQ-005, REQ-008: 50ms(20FPS) QTimer が開始・tick更新・切替停止・0.0秒終了停止を行うこと。"""
+        self.assertEqual(self.window.game_timer.interval(), 50)
+        self.assertFalse(self.window.game_timer.isActive())
+
+        self.window.start_button.click()
+        self.assertTrue(self.window.game_timer.isActive())
+        self.assertTrue(self.engine.is_playing)
+
+        # 1 tick (0.05秒) 進めると残り時間が 29.95 -> 表示 30.0 / 29.9 に更新される
+        self.window.on_game_tick()
+        self.assertAlmostEqual(self.engine.remaining_sec, 29.95, places=3)
+
+        # モード切替時はタイマーが停止する
+        self.window.mode_combo.setCurrentIndex(1)
+        self.assertFalse(self.window.game_timer.isActive())
+        self.assertFalse(self.engine.is_playing)
+
+        # 再開し、残り時間 0.05 秒から 1 tick 進めて 0.0 秒に到達するとタイマー停止＆ハイスコア反映
+        self.window.start_button.click()
+        self.assertTrue(self.window.game_timer.isActive())
+        self.engine.score = 1500
+        self.engine.remaining_sec = 0.05
+        self.window.on_game_tick()
+
+        self.assertEqual(self.engine.remaining_sec, 0.0)
+        self.assertFalse(self.engine.is_playing)
+        self.assertFalse(self.window.game_timer.isActive())
+        self.assertEqual(self.window.time_label.text(), "残り: 0.0秒")
+        self.assertIn("1500", self.window.highscore_label.text())
 
 
 def _run_worker_loop() -> None:
