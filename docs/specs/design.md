@@ -1,8 +1,8 @@
 # 設計書: フェイスバスター（Face Buster）
 
-- バージョン: v1.1
-- 対応する要求仕様書: docs/specs/requirements.md v1.2
-- 最終更新日: 2026-12-01
+- バージョン: v1.2
+- 対応する要求仕様書: docs/specs/requirements.md v1.3
+- 最終更新日: 2026-12-08
 - ステータス: 承認済み
 
 ## 1. 全体構成（モジュール構成図）
@@ -28,8 +28,8 @@ flowchart LR
 | モジュール（ファイル） | 責務 | 担当者 | 依存してよいもの |
 |------------------------|------|--------|------------------|
 | `app/image_processor.py` | 日本語パス対応の画像読み込み、OpenCV Haar Cascade による顔検出と正方形切り抜き（非検出時は中央切り抜き）、3種のヒット時ダメージエフェクト加工、HSV色相変換によるニセモノ生成、強調加工＋二重赤枠＋上部王冠マーク（文字なし）による強敵画像生成、円形アルファマスクRGBA変換 | 荘司悠翔 | `cv2` (`opencv-contrib-python`), `numpy`, Python標準ライブラリ（`pathlib`, `dataclasses` 等）※`PyQt5` 禁止 |
-| `app/game_engine.py` | 3段階難易度のパラメータ・得点倍率管理、モグラたたきモード（3×3穴）とシューティングモード（安全領域スポーン・等速移動・外周10px壁のみバウンド）の進行、クリック当たり判定（重なり時の最前面1体優先・強敵HP減少・ニセモノ減点・空振り減点）、スコア・コンボ計算、`data/highscores.json` の読み書き | 加藤樹 | Python標準ライブラリ（`math`, `random`, `json`, `pathlib`, `dataclasses` 等）※`PyQt5`・`cv2` 禁止 |
-| `app/gui_window.py`（および起動エントリ `app/main.py`） | PyQt5 メインウィンドウ（部品①〜⑦）の構築、画像未選択時の開始エラーダイアログ表示、RGBA配列から `QPixmap` に変換、20FPS（50ms `QTimer`）ループ制御、穴・移動ターゲット・強敵HPゲージ・シアン色レーザー（0.25秒）・ダメージ画像（0.4秒）の描画 | 大谷万尋 | `PyQt5`, `numpy`, `app.image_processor`, `app.game_engine`, Python標準ライブラリ |
+| `app/game_engine.py` | 3段階難易度のパラメータ・得点倍率管理、モグラたたきモード（3×3穴）とシューティングモード（安全領域スポーン・等速移動・外周10px壁のみバウンド）の進行、クリック当たり判定（重なり時の最前面1体優先・強敵HP減少・ニセモノ減点・空振り減点）、スコア・コンボ・最大コンボ・ハイスコア更新フラグの集計、`data/highscores.json` の読み書き | 加藤樹 | Python標準ライブラリ（`math`, `random`, `json`, `pathlib`, `dataclasses` 等）※`PyQt5`・`cv2` 禁止 |
+| `app/gui_window.py`（および起動エントリ `app/main.py`） | PyQt5 メインウィンドウ（部品①〜⑦・スコア拡大表示・常時1行ルールガイド）の構築、画像未選択時の開始エラーダイアログ表示、RGBA配列から `QPixmap` に変換、20FPS（50ms `QTimer`）ループ制御、穴・移動ターゲット・強敵HPゲージ・シアン色レーザー（0.25秒）・ダメージ画像（0.4秒）・終了時リザルトオーバーレイの描画 | 大谷万尋 | `PyQt5`, `numpy`, `app.image_processor`, `app.game_engine`, Python標準ライブラリ |
 
 ## 3. データ構造
 
@@ -160,6 +160,8 @@ flowchart LR
     - `canvas_width: int`（既定 `720`）、`canvas_height: int`（既定 `520`）
     - `score: int`（現在のスコア、初期値 `0`）
     - `combo: int`（現在のコンボ数、初期値 `0`）
+    - `max_combo: int`（そのプレイ中に達成した最大コンボ数、初期値 `0`）
+    - `is_new_highscore: bool`（ゲーム終了時にハイスコアを更新したかどうか、初期値 `False`）
     - `remaining_sec: float`（残り秒数、初期値 `30.0`）
     - `is_playing: bool`（プレイ中かどうか、初期値 `False`）
     - `mode: str`（`"whack"` または `"shooting"`、初期値 `"whack"`）
@@ -174,10 +176,10 @@ flowchart LR
     - `def tick(self, dt_sec: float = 0.05) -> None:`
     - `def handle_click(self, x: float, y: float) -> ClickResult:`
 - 入力 / 出力・動作仕様:
-  - `start_game`: `mode`・`difficulty` を設定し、`score = 0`, `combo = 0`, `remaining_sec = duration_sec`, `targets.clear()`, `is_playing = True` に初期化する（`reset` は `is_playing = False` のまま同様に初期化する）。
+  - `start_game`: `mode`・`difficulty` を設定し、`score = 0`, `combo = 0`, `max_combo = 0`, `is_new_highscore = False`, `remaining_sec = duration_sec`, `targets.clear()`, `is_playing = True` に初期化する（`reset` は `is_playing = False` のまま同様に初期化する）。
   - `get_current_highscore`: 現在の `self.mode`, `self.difficulty` に対する `self.highscore_store.get(self.mode, self.difficulty)` を返す。
   - `tick`:
-    1. `is_playing == False` のときは何もしない。`remaining_sec = max(0.0, round(remaining_sec - dt_sec, 4))` とし、`remaining_sec <= 0.0` に達したら `is_playing = False` に遷移して `highscore_store.update_if_higher(mode, difficulty, score)` を呼び終了する（経過・残り秒数はスコアに加算しない）。
+    1. `is_playing == False` のときは何もしない。`remaining_sec = max(0.0, round(remaining_sec - dt_sec, 4))` とし、`remaining_sec <= 0.0` に達したら `is_playing = False` に遷移して `self.is_new_highscore = self.highscore_store.update_if_higher(mode, difficulty, score)` を実行・保持し終了する（経過・残り秒数はスコアに加算しない）。
     2. **既存ターゲットの更新と寿命消滅**: `self.targets` の各要素の `remaining_ticks` を `1` 減算し、`remaining_ticks > 0` のものだけを `self.targets` に残す（モグラ・射撃ともに時間経過で自動消滅するため、ニセモノで出現枠が埋まり続けることはない）。
     3. **移動と壁バウンド（`"active"` のみ・`"hit"` は停止）**: シューティングモードでは **`state == "active"` のターゲットのみ** `x += vx, y += vy` で移動し、外周10px壁のみでバウンドする（ターゲット同士はすり抜け）。**`state == "hit"`（ダメージ表示中の0.4秒間）のターゲットは移動せずその場に固定（停止）する**。
     4. **新規スポーンと種別ごとの同時出現上限**:
@@ -189,9 +191,9 @@ flowchart LR
   - `handle_click`:
     - `is_playing == False` のときは `ClickResult("ignored", 0, None)` を返す。
     - 複数ターゲットが重なる座標では、`self.targets` の**末尾（後から出現し最前面に描画される側）から逆順に走査**し、最初に `hypot(x - tx, y - ty) <= radius` を満たした `state == "active"` な1体のみを処理する（`AC-006-2`）。
-    - 通常ヒット: `combo += 1`、`delta = int((100 + size_bonus + min(combo * 20, 200)) * multiplier)` を加算し、`state = "hit"`, `vx = 0.0`, `vy = 0.0`, `remaining_ticks = 8`（`0.4秒`）にしてその場に停止させる。
+    - 通常ヒット: `combo += 1`、`max_combo = max(max_combo, combo)`、`delta = int((100 + size_bonus + min(combo * 20, 200)) * multiplier)` を加算し、`state = "hit"`, `vx = 0.0`, `vy = 0.0`, `remaining_ticks = 8`（`0.4秒`）にしてその場に停止させる。
     - ニセモノヒット: `combo = 0`、`score = max(0, score - 150)`、`state = "hit"`, `vx = 0.0`, `vy = 0.0`, `remaining_ticks = 8` にしてその場に停止させる。
-    - ボスヒット: `hp -= 1`。`hp > 0` なら `"active"` のまま移動・出現を継続（スコア・コンボ不変）。`hp == 0` で撃破したら `combo += 1`、`delta = int((500 + min(combo * 20, 200)) * multiplier)` を加算し、`state = "hit"`, `vx = 0.0`, `vy = 0.0`, `remaining_ticks = 8` にして停止させる（ゲーム自体は `remaining_sec == 0.0` まで継続）。
+    - ボスヒット: `hp -= 1`。`hp > 0` なら `"active"` のまま移動・出現を継続（スコア・コンボ不変）。`hp == 0` で撃破したら `combo += 1`、`max_combo = max(max_combo, combo)`、`delta = int((500 + min(combo * 20, 200)) * multiplier)` を加算し、`state = "hit"`, `vx = 0.0`, `vy = 0.0`, `remaining_ticks = 8` にして停止させる（ゲーム自体は `remaining_sec == 0.0` まで継続）。
     - 空振り（どの `"active"` ターゲットにも当たらない）: `combo = 0`、`score = max(0, score - params.miss_penalty)`（初級 `0` / 中級 `20` / 上級 `50`）。
 - 事前条件 / 事後条件: `rng`（乱数生成器）を外部注入できるため、単体テストでシード固定による完全な再現テストが可能。
 - 例外: 未定義の `mode` / `difficulty` 指定時は `ValueError`。
@@ -206,9 +208,10 @@ flowchart LR
   - ボスが `"active"` の間はターゲット上部に残りHPゲージを描画する（`AC-004-2`）。
   - `"hit"` 状態のターゲット（`8 tick = 0.4秒`）はダメージ画像とスコア増減テキストを描画する（`AC-002-2`）。
   - シューティングモードでのクリック時は、画面下部中央 `(W // 2, H)` からクリック座標まで **シアン色 `RGB(0, 255, 255)`・線幅 `4px` のレーザーを `5 tick`（`0.25秒間`）** 描画する（`AC-006-3`）。
+  - ゲーム終了状態（`not engine.is_playing and engine.remaining_sec <= 0.0`）のときは、キャンバス上に半透明パネルのリザルトオーバーレイを描画し、最終スコア（`engine.score`）、最大コンボ数（`engine.max_combo`）、ハイスコア更新時（`engine.is_new_highscore == True`）の `"NEW HIGH SCORE!"` バッジ、および「⑤『ゲーム開始！』ボタンでもう一度プレイ」のリトライ案内を表示する（`AC-005-4`, `AC-006-5`）。
 - 例外: なし
 - 担当者: 大谷万尋
-- 対応REQ: REQ-002（AC-002-2）, REQ-004（AC-004-2）, REQ-005, REQ-006（AC-006-2, AC-006-3）
+- 対応REQ: REQ-002（AC-002-2）, REQ-004（AC-004-2）, REQ-005（AC-005-4）, REQ-006（AC-006-2, AC-006-3, AC-006-5）
 
 ### DES-008: メインウィンドウ `MainWindow` およびエントリポイント `app/main.py`
 - シグネチャ: `class MainWindow(QMainWindow):` / `def main() -> None:`
@@ -218,6 +221,8 @@ flowchart LR
   - ①で有効な画像を読み込んだら `build_target_sprites` を呼び、`has_loaded_image = True` に更新する。
   - ④ヒット画像処理プルダウン変更時は、読み込み済み画像に対してスプライトを再生成する。
   - ②モード・③難易度変更時はゲームをリセットし、⑥バーのハイスコア表示を `HighScoreStore.get` の値に更新する。
+  - ⑥ステータス・スコア表示バーのスコア・ハイスコア・コンボ数・残り時間は拡大太字（`18px` bold 以上）で表示し、プレイ中の視認性を確保する。
+  - ウィンドウ上部に常時表示の1行ルールガイドラベル（通常＝金枠 `+100点＋コンボ`、ニセモノ＝青枠 `-150点＆コンボ0`、強敵＝王冠＋二重赤枠 `複数回ヒットで+500点`）を配置する。
 - 例外: `load_image` が `ValueError` を送出した場合は `QMessageBox.warning` でエラー通知し、クラッシュさせずに再選択可能な状態を維持する。
 - 担当者: 大谷万尋
 - 対応REQ: REQ-001（AC-001-1, AC-001-4）, REQ-007, REQ-008, NFR-001, NFR-002
@@ -231,7 +236,7 @@ flowchart LR
 | `READY`（待機中） | ⑤「ゲーム開始！」押下 | `PLAYING`（プレイ中） | スコア0・コンボ0・残り30.0秒で `QTimer(50ms)` 開始 |
 | `PLAYING`（プレイ中） | ⑦キャンバス左クリック | `PLAYING`（プレイ中） | 当たり判定・スコア計算・0.4秒ダメージ表示・0.25秒レーザー描画 |
 | `PLAYING`（プレイ中） | ②モード切替 または ③難易度切替 | `READY`（待機中） | タイマー停止・初期状態リセット・該当ハイスコア表示更新 |
-| `PLAYING`（プレイ中） | 残り時間が `0.0秒` に到達 | `RESULT`（終了・結果表示） | タイマー停止・最終スコア表示・ハイスコア更新時は `data/highscores.json` 保存 |
+| `PLAYING`（プレイ中） | 残り時間が `0.0秒` に到達 | `RESULT`（終了・結果表示） | タイマー停止・キャンバス上にリザルトオーバーレイ（最終スコア・最大コンボ・ハイスコア更新有無・リトライ案内）を表示・ハイスコア更新時は `data/highscores.json` 保存 |
 | `RESULT`（終了・結果表示） | ⑤「ゲーム開始！」押下 | `PLAYING`（プレイ中） | 同じ画像・選択中モード＆難易度で再スタート |
 | `RESULT`（終了・結果表示） | ①で別の画像を選択 | `READY`（待機中） | 新しい画像でスプライトを再生成 |
 
@@ -254,15 +259,18 @@ flowchart LR
     - 通常ヒット・コンボ上限200・サイズボーナス・ニセモノ-150（下限0・コンボ0）・空振り減点（0/-20/-50）の計算検証（`AC-003-2`, `AC-005-2`, `AC-005-3`, `AC-006-2`, `AC-006-4`）
     - ボス途中ヒット（HP減少・消滅しない）とHP=0撃破（+500×倍率・0.4秒=8tickヒット表示・ゲーム継続）検証（`AC-002-2`, `AC-004-2`, `AC-004-3`）
     - シューティングモードの外周10px壁バウンド・ターゲット同士すり抜け・重なり座標クリック時の最前面1体のみヒット検証（`AC-006-1`, `AC-006-2`）
-    - 30.0秒経過でのゲーム終了・経過秒数がスコアに加算されないことの検証（`AC-005-4`, `AC-006-5`）
+    - 30.0秒経過でのゲーム終了・経過秒数がスコアに加算されないこと・`max_combo` および `is_new_highscore` が正しく集計・リセットされることの検証（`AC-005-4`, `AC-006-5`, `AC-008-1`）
     - 一時ディレクトリを用いた `HighScoreStore` の保存・読み込み・破損JSON復旧テスト（`AC-008-1`, `AC-008-2`）
+  - `tests/test_gui_window.py`:
+    - 画像未選択時の開始警告ダイアログ・開始防止検証（`AC-001-4`）
+    - キャンバス描画（3×3穴・射撃グリッド・強敵HPバー・0.25秒シアンレーザー・0.4秒ダメージ表示）および終了時リザルトオーバーレイ・スコア文字拡大・常時ルールガイド表示の検証（`AC-002-2`, `AC-004-2`, `AC-005-4`, `AC-006-3`, `AC-006-5`）
 - **テスト画像の置き場所と正解定義**:
   - `data/test_images/faces/`: 利用条件を確認済みの正面顔画像10枚（`face_01.png` 〜 `face_10.png`）を配置し、`data/test_images/ground_truth.json` に各画像の期待される顔中心座標範囲を記録する。
   - `data/test_images/non_faces/`: 顔を含まない風景・図形画像2枚以上を配置する。
 - **手動テスト（Day 4 統合時に Windows / macOS 両方で確認）**:
   - 画像未選択で「ゲーム開始！」を押した際にエラーダイアログが出ること（`AC-001-4`）
   - シューティングモードでクリック時にシアン色レーザー（幅4px）が約0.25秒表示されること（`AC-006-3`）
-  - ボスのHPゲージと「BOSS」バッジが視認でき、20FPSで遅延なく操作できること（`NFR-001-2`）
+  - 強敵のHPゲージと二重赤枠＋王冠マークが視認でき、20FPSで遅延なく操作できること（`NFR-001-2`）
 
 ## 8. 要求との対応表
 | REQ / NFR | DES | 備考 |
@@ -293,3 +301,4 @@ flowchart LR
 | v0.3 | 2026-11-30 | PR #4 レビュー反映：`GameEngine` の公開属性名（`targets`, `remaining_sec` 等）の統一・明記、シューティング出現寿命（`shooting_duration_sec`・ボス2倍寿命）、1tick1体スポーンとボス同時1体/ニセモノ `上限-1` 制限＆ニセモノ中サイズ固定、`"hit"` 状態中の移動停止を明記 |
 | v1.0 | 2026-12-01 | Day 3 設計レビューにて3モジュールの担当者（①荘司悠翔、②加藤樹、③大谷万尋）を記入し、v1.0（承認済み）として確定 |
 | v1.1 | 2026-12-01 | CR-001反映：呼称を「ボス」から「強敵」に統一（内部識別子は維持）、強敵スプライトの描画を「二重赤枠＋上部王冠マークのみ（文字なし）」に変更、`opencv-contrib-python` を明記 |
+| v1.2 | 2026-12-08 | CR-002反映：`GameEngine` に `max_combo`・`is_new_highscore` 属性を追加（DES-006）、`GameCanvas` の終了時リザルトオーバーレイ描画（DES-007）、`MainWindow` のスコア18px太字強調および常時1行ルールガイド表示（DES-008）を追記 |
