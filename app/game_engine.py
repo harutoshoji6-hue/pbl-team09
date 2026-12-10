@@ -199,6 +199,8 @@ class GameEngine:
         self.canvas_height: int = canvas_height
         self.score: int = 0
         self.combo: int = 0
+        self.max_combo: int = 0
+        self.is_new_highscore: bool = False
         self.remaining_sec: float = 30.0
         self.is_playing: bool = False
         self.mode: str = "whack"
@@ -216,6 +218,8 @@ class GameEngine:
         self.difficulty = difficulty
         self.score = 0
         self.combo = 0
+        self.max_combo = 0
+        self.is_new_highscore = False
         self.remaining_sec = float(duration_sec)
         self.targets.clear()
         self.is_playing = True
@@ -227,6 +231,8 @@ class GameEngine:
         self.difficulty = difficulty
         self.score = 0
         self.combo = 0
+        self.max_combo = 0
+        self.is_new_highscore = False
         self.remaining_sec = 30.0
         self.targets.clear()
         self.is_playing = False
@@ -244,7 +250,9 @@ class GameEngine:
         if self.remaining_sec <= 0.0:
             self.remaining_sec = 0.0
             self.is_playing = False
-            self.highscore_store.update_if_higher(self.mode, self.difficulty, self.score)
+            self.is_new_highscore = self.highscore_store.update_if_higher(
+                self.mode, self.difficulty, self.score
+            )
             return
 
         # 既存ターゲットの寿命減算と消滅
@@ -456,6 +464,7 @@ class GameEngine:
                 return ClickResult("hit_boss_damage", 0, pos)
 
             self.combo += 1
+            self.max_combo = max(self.max_combo, self.combo)
             combo_bonus = min(self.combo * 20, 200)
             delta = int((500 + combo_bonus) * params.score_multiplier)
             self.score += delta
@@ -468,6 +477,7 @@ class GameEngine:
 
         # kind == "normal"
         self.combo += 1
+        self.max_combo = max(self.max_combo, self.combo)
         combo_bonus = min(self.combo * 20, 200)
         size_bonus = 0
         if self.mode == "shooting":

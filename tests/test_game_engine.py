@@ -605,5 +605,105 @@ class TestShootingGameEngineReq006(unittest.TestCase):
             self.assertEqual(engine.highscore_store.get("whack", "normal"), 0)
 
 
+class TestResultStatsReq005Req006Req008(unittest.TestCase):
+    """REQ-005 (AC-005-4) / REQ-006 (AC-006-5) / REQ-008 (AC-008-1) / DES-006: CR-002 リザルト集計属性の単体テスト."""
+
+    def _make_engine(self, tmpdir: str, seed: int = 99) -> GameEngine:
+        store = HighScoreStore(Path(tmpdir) / "highscores.json")
+        return GameEngine(rng=random.Random(seed), highscore_store=store)
+
+    def test_req_005_ac_005_4_max_combo_tracks_peak_across_hits_resets_and_restarts(self) -> None:
+        """REQ-005 / AC-005-4 & DES-006: max_combo が通常ヒット・強敵撃破で更新され、ニセモノ/空振り後も最大値を保持し、start/resetで0に戻ること."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+            self.assertEqual(engine.max_combo, 0)
+            self.assertFalse(engine.is_new_highscore)
+
+            engine.start_game("whack", "normal")
+            t1 = TargetEntity(0, 140.0, 120.0, 0.0, 0.0, 60, "large", "normal", 1, 1, "active", 22)
+            t2 = TargetEntity(1, 360.0, 120.0, 0.0, 0.0, 60, "large", "normal", 1, 1, "active", 22)
+            boss = TargetEntity(2, 580.0, 120.0, 0.0, 0.0, 75, "boss", "boss", 2, 4, "active", 44)
+            decoy = TargetEntity(3, 140.0, 275.0, 0.0, 0.0, 60, "large", "decoy", 1, 1, "active", 22)
+            t3 = TargetEntity(4, 360.0, 275.0, 0.0, 0.0, 60, "large", "normal", 1, 1, "active", 22)
+            engine.targets = [t1, t2, boss, decoy, t3]
+
+            # 通常2連続ヒット -> combo=2, max_combo=2
+            engine.handle_click(140.0, 120.0)
+            engine.handle_click(360.0, 120.0)
+            self.assertEqual(engine.combo, 2)
+            self.assertEqual(engine.max_combo, 2)
+
+            # 強敵の途中ヒット (HP 2->1) -> コンボは増えず max_combo=2 のまま
+            engine.handle_click(580.0, 120.0)
+            self.assertEqual(engine.combo, 2)
+            self.assertEqual(engine.max_combo, 2)
+
+            # 強敵撃破 (HP 1->0) -> combo=3, max_combo=3
+            engine.handle_click(580.0, 120.0)
+            self.assertEqual(engine.combo, 3)
+            self.assertEqual(engine.max_combo, 3)
+
+            # ニセモノヒットで combo=0 にリセットされても max_combo=3 は保持される
+            engine.handle_click(140.0, 275.0)
+            self.assertEqual(engine.combo, 0)
+            self.assertEqual(engine.max_combo, 3)
+
+            # その後1回ヒット (combo=1) および空振り (combo=0) でも max_combo=3 を維持
+            engine.handle_click(360.0, 275.0)
+            self.assertEqual(engine.combo, 1)
+            self.assertEqual(engine.max_combo, 3)
+            engine.handle_click(10.0, 10.0)
+            self.assertEqual(engine.combo, 0)
+            self.assertEqual(engine.max_combo, 3)
+
+            # reset および start_game で 0 に初期化されること
+            engine.reset("whack", "normal")
+            self.assertEqual(engine.max_combo, 0)
+
+            engine.start_game("shooting", "easy")
+            st = TargetEntity(None, 200.0, 200.0, 0.0, 0.0, 45, "small", "normal", 1, 1, "active", 60)
+            engine.targets = [st]
+            engine.handle_click(200.0, 200.0)
+            self.assertEqual(engine.max_combo, 1)
+            engine.start_game("shooting", "easy")
+            self.assertEqual(engine.max_combo, 0)
+
+    def test_req_006_ac_006_5_and_req_008_ac_008_1_is_new_highscore_flag_on_end_and_reset(self) -> None:
+        """REQ-006 / AC-006-5 & REQ-008 / AC-008-1: 時間切れ終了時にハイスコア更新有無を is_new_highscore に保持し、再開/resetで False に戻ること."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._make_engine(tmpdir)
+
+            # 1回目: スコアを獲得して 0.0秒終了 -> ハイスコア更新 (True)
+            engine.start_game("shooting", "easy", duration_sec=0.05)
+            t1 = TargetEntity(None, 200.0, 200.0, 0.0, 0.0, 70, "large", "normal", 1, 1, "active", 60)
+            engine.targets = [t1]
+            engine.handle_click(200.0, 200.0)  # +120点
+            self.assertFalse(engine.is_new_highscore)
+
+            engine.tick(0.05)
+            self.assertFalse(engine.is_playing)
+            self.assertEqual(engine.remaining_sec, 0.0)
+            self.assertTrue(engine.is_new_highscore)
+            self.assertEqual(engine.get_current_highscore(), 120)
+
+            # 2回目: start_game 直後に False にリセットされ、同点 (120点) で終了した場合は更新なし (False)
+            engine.start_game("shooting", "easy", duration_sec=0.05)
+            self.assertFalse(engine.is_new_highscore)
+            t2 = TargetEntity(None, 200.0, 200.0, 0.0, 0.0, 70, "large", "normal", 1, 1, "active", 60)
+            engine.targets = [t2]
+            engine.handle_click(200.0, 200.0)  # +120点（既存ハイスコアと同点）
+            engine.tick(0.05)
+            self.assertFalse(engine.is_playing)
+            self.assertFalse(engine.is_new_highscore)
+
+            # 3回目: 上回るスコア (300点) で True になった後、reset() でも False に戻ること
+            engine.start_game("shooting", "easy", duration_sec=0.05)
+            engine.score = 300
+            engine.tick(0.05)
+            self.assertTrue(engine.is_new_highscore)
+            engine.reset("shooting", "easy")
+            self.assertFalse(engine.is_new_highscore)
+
+
 if __name__ == "__main__":
     unittest.main()
