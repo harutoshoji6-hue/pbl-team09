@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -46,6 +47,7 @@ LASER_DISPLAY_TICKS = 5  # 0.25秒 (@20FPS)
 SHOOTING_GRID_STEP = 60
 
 SCORE_BAR_FONT_PX = 18
+COMBO_GAUGE_MAX = 10  # min(combo * 20, 200) の上限 (10コンボ = +200点 MAX)
 RULE_GUIDE_TEXT = (
     "【ルール】通常(金枠): +100点＋コンボ ｜ "
     "ニセモノ(青枠): -150点＆コンボ0 ｜ "
@@ -53,6 +55,45 @@ RULE_GUIDE_TEXT = (
 )
 
 IMAGE_FILE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"
+
+
+def _combo_gauge_tier(combo: int) -> int:
+    """コンボ数に応じた視覚ティア (0: なし, 1: 1〜4, 2: 5〜9, 3: 10+ MAX) を返す。"""
+    if combo <= 0:
+        return 0
+    if combo < 5:
+        return 1
+    if combo < COMBO_GAUGE_MAX:
+        return 2
+    return 3
+
+
+def _combo_gauge_stylesheet(tier: int) -> str:
+    """コンボティア別の QProgressBar スタイルシートを返す。"""
+    if tier == 0:
+        border, bg, fg, chunk = "#546e7a", "#263238", "#cfd8dc", "#607d8b"
+    elif tier == 1:
+        border, bg, fg, chunk = "#00acc1", "#182832", "#ffffff", "#00bcd4"
+    elif tier == 2:
+        border, bg, fg, chunk = "#fb8c00", "#2c1e12", "#ffffff", "#ff9800"
+    else:
+        border, bg, fg, chunk = "#ffab00", "#3a2e00", "#1a1a1a", "#ffd700"
+
+    return (
+        f"QProgressBar {{"
+        f" border: 2px solid {border};"
+        f" border-radius: 6px;"
+        f" background-color: {bg};"
+        f" color: {fg};"
+        f" font-weight: bold;"
+        f" font-size: 13px;"
+        f" text-align: center;"
+        f"}}"
+        f"QProgressBar::chunk {{"
+        f" background-color: {chunk};"
+        f" border-radius: 4px;"
+        f"}}"
+    )
 
 MODE_OPTIONS: list[tuple[str, str]] = [
     ("モグラたたきモード", "whack"),
@@ -450,6 +491,7 @@ class MainWindow(QMainWindow):
         self.engine = engine if engine is not None else GameEngine()
         self.has_loaded_image: bool = False
         self._loaded_bgr: np.ndarray | None = None
+        self._last_combo_tier: int | None = None
 
         self.game_timer = QTimer(self)
         self.game_timer.setInterval(TIMER_INTERVAL_MS)
@@ -496,13 +538,21 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(controls_layout)
 
-        # ⑥ ステータス・スコア表示バー（スコア・ハイスコア・コンボ・残り時間は 18px 太字強調）
+        # ⑥ ステータス・スコア表示バー（スコア・ハイスコア・コンボ・残り時間は 18px 太字強調＋コンボゲージ併設）
         status_layout = QHBoxLayout()
-        status_layout.setSpacing(16)
+        status_layout.setSpacing(12)
         self.status_label = QLabel("画像状態: 未選択", self)
         self.score_label = QLabel("スコア: 0", self)
         self.highscore_label = QLabel("ハイスコア: 0", self)
         self.combo_label = QLabel("コンボ: 0", self)
+
+        self.combo_gauge = QProgressBar(self)
+        self.combo_gauge.setRange(0, COMBO_GAUGE_MAX)
+        self.combo_gauge.setValue(0)
+        self.combo_gauge.setTextVisible(True)
+        self.combo_gauge.setAlignment(Qt.AlignCenter)
+        self.combo_gauge.setFixedSize(120, 24)
+
         self.time_label = QLabel("残り: 30.0秒", self)
 
         score_bar_font = QFont()
@@ -520,6 +570,7 @@ class MainWindow(QMainWindow):
         status_layout.addWidget(self.score_label)
         status_layout.addWidget(self.highscore_label)
         status_layout.addWidget(self.combo_label)
+        status_layout.addWidget(self.combo_gauge)
         status_layout.addWidget(self.time_label)
 
         root_layout.addLayout(status_layout)
@@ -680,4 +731,20 @@ class MainWindow(QMainWindow):
         self.score_label.setText(f"スコア: {score}")
         self.highscore_label.setText(f"ハイスコア: {highscore}")
         self.combo_label.setText(f"コンボ: {combo}")
+        self._update_combo_gauge(int(combo))
         self.time_label.setText(f"残り: {remaining_sec:.1f}秒")
+
+    def _update_combo_gauge(self, combo: int) -> None:
+        """コンボ数に応じてコンボゲージ (0〜10) の値・ボーナス表記・段階色を更新する（CR-004）。"""
+        clamped = min(max(0, combo), COMBO_GAUGE_MAX)
+        self.combo_gauge.setValue(clamped)
+
+        if combo >= COMBO_GAUGE_MAX:
+            self.combo_gauge.setFormat("MAX +200!")
+        else:
+            self.combo_gauge.setFormat(f"+{clamped * 20}")
+
+        tier = _combo_gauge_tier(combo)
+        if tier != self._last_combo_tier:
+            self._last_combo_tier = tier
+            self.combo_gauge.setStyleSheet(_combo_gauge_stylesheet(tier))

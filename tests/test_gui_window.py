@@ -1213,6 +1213,181 @@ class TestResultAndGuideUI(unittest.TestCase):
         self.assertNotIn("もう一度プレイ", " | ".join(drawn_texts))
 
 
+class TestComboGaugeUI(unittest.TestCase):
+    """T-015 (CR-004): コンボボーナス進捗ゲージ UI（0〜10コンボ・段階色変化・MAX強調・0リセット）のテスト。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            from PyQt5.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            cls.app = app if app is not None else QApplication([])
+
+    def setUp(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) != "1":
+            return
+        from app.gui_window import MainWindow
+
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        store = HighScoreStore(Path(self.tmp_dir.name) / "highscores.json")
+        self.engine = GameEngine(highscore_store=store)
+        self.window = MainWindow(engine=self.engine)
+        self.window.has_loaded_image = True
+
+    def tearDown(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            if hasattr(self, "window"):
+                self.window.game_timer.stop()
+                self.window.close()
+            if hasattr(self, "tmp_dir"):
+                self.tmp_dir.cleanup()
+
+    @_isolated_qt_test
+    def test_req_005_req_006_combo_gauge_initialized_at_zero(self) -> None:
+        """REQ-005 (AC-005-2), REQ-006 (AC-006-2), DES-008 (CR-004): 起動直後に combo_gauge (0〜10, 初期値0) が配置されること。"""
+        from PyQt5.QtWidgets import QProgressBar
+
+        self.assertTrue(hasattr(self.window, "combo_gauge"))
+        gauge = self.window.combo_gauge
+        self.assertIsInstance(gauge, QProgressBar)
+        self.assertFalse(gauge.isHidden())
+        self.assertEqual(gauge.minimum(), 0)
+        self.assertEqual(gauge.maximum(), 10)
+        self.assertEqual(gauge.value(), 0)
+        self.assertIn("+0", gauge.format())
+        self.assertEqual(self.window.canvas.width(), 720)
+        self.assertEqual(self.window.canvas.height(), 520)
+
+    @_isolated_qt_test
+    def test_req_005_ac_005_2_combo_gauge_grows_changes_tier_color_and_clamps_at_10_max(
+        self,
+    ) -> None:
+        """REQ-005 (AC-005-2), REQ-006 (AC-006-2), DES-008 (CR-004): コンボ増加でゲージ値・ボーナス表記・段階色が変化し、10以上でMAXクランプされること。"""
+        gauge = self.window.combo_gauge
+        style_zero = gauge.styleSheet()
+
+        self.engine.combo = 3
+        self.window.update_status_bar()
+        self.assertEqual(gauge.value(), 3)
+        self.assertIn("+60", gauge.format())
+        style_low = gauge.styleSheet()
+        self.assertNotEqual(style_zero, style_low)
+
+        self.engine.combo = 6
+        self.window.update_status_bar()
+        self.assertEqual(gauge.value(), 6)
+        self.assertIn("+120", gauge.format())
+        style_mid = gauge.styleSheet()
+        self.assertNotEqual(style_low, style_mid)
+
+        self.engine.combo = 10
+        self.window.update_status_bar()
+        self.assertEqual(gauge.value(), 10)
+        self.assertIn("MAX", gauge.format())
+        self.assertIn("200", gauge.format())
+        style_max = gauge.styleSheet()
+        self.assertNotEqual(style_mid, style_max)
+
+        # 10コンボ超（14コンボ）でもプログレスバー値は 10 にクランプされ MAX 表示を維持
+        self.engine.combo = 14
+        self.window.update_status_bar()
+        self.assertEqual(gauge.value(), 10)
+        self.assertIn("MAX", gauge.format())
+
+    @_isolated_qt_test
+    def test_req_005_ac_005_3_req_003_ac_003_2_combo_gauge_resets_to_zero_on_miss_decoy_or_reset(
+        self,
+    ) -> None:
+        """REQ-005 (AC-005-3), REQ-003 (AC-003-2), DES-008 (CR-004): 実クリックヒットでゲージが伸び、空振り・ニセモノ・モード切替で 0 に戻ること。"""
+        from PyQt5.QtCore import QEvent, QPoint, Qt
+        from PyQt5.QtGui import QMouseEvent
+        from PyQt5.QtWidgets import QApplication
+
+        self.window.start_button.click()
+        self.window.game_timer.stop()
+
+        # 通常ターゲットを2回ヒット -> コンボ2・ゲージ2 (+40)
+        for idx in range(2):
+            self.engine.targets = [
+                TargetEntity(
+                    slot_index=idx,
+                    x=140.0,
+                    y=120.0,
+                    vx=0.0,
+                    vy=0.0,
+                    radius=65,
+                    size_tier="large",
+                    kind="normal",
+                    hp=1,
+                    max_hp=1,
+                    state="active",
+                    remaining_ticks=30,
+                )
+            ]
+            hit_click = QMouseEvent(
+                QEvent.MouseButtonPress,
+                QPoint(140, 120),
+                Qt.LeftButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            QApplication.sendEvent(self.window.canvas, hit_click)
+
+        self.assertEqual(self.window.combo_gauge.value(), 2)
+        self.assertIn("+40", self.window.combo_gauge.format())
+
+        # 空振りクリック -> ゲージ 0 (+0) にリセット
+        self.engine.targets.clear()
+        miss_click = QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPoint(10, 10),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(self.window.canvas, miss_click)
+        self.assertEqual(self.window.combo_gauge.value(), 0)
+        self.assertIn("+0", self.window.combo_gauge.format())
+
+        # 再度コンボを積んでからニセモノをクリック -> ゲージ 0 にリセット
+        self.engine.combo = 5
+        self.window.update_status_bar()
+        self.assertEqual(self.window.combo_gauge.value(), 5)
+
+        self.engine.targets = [
+            TargetEntity(
+                slot_index=2,
+                x=580.0,
+                y=120.0,
+                vx=0.0,
+                vy=0.0,
+                radius=65,
+                size_tier="large",
+                kind="decoy",
+                hp=1,
+                max_hp=1,
+                state="active",
+                remaining_ticks=30,
+            )
+        ]
+        decoy_click = QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPoint(580, 120),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(self.window.canvas, decoy_click)
+        self.assertEqual(self.window.combo_gauge.value(), 0)
+
+        # モード切替リセット時にも 0 に戻ること
+        self.engine.combo = 8
+        self.window.update_status_bar()
+        self.window.mode_combo.setCurrentIndex(1)
+        self.assertEqual(self.window.combo_gauge.value(), 0)
+
+
 def _run_worker_loop() -> None:
     """サブプロセス側のリクエスト処理ループ。"""
     initialized_classes: dict[str, type[unittest.TestCase]] = {}
