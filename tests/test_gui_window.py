@@ -170,9 +170,25 @@ def _render_widget_to_qimage(widget: Any) -> Any:
     """QWidget を QImage (RGB32) にオフスクリーン描画して返す（ワーカー内専用）。"""
     from PyQt5.QtGui import QImage
 
+    if widget.parentWidget() is not None:
+        top = widget.window()
+        if top is not None:
+            top.ensurePolished()
+            central = getattr(top, "centralWidget", lambda: None)()
+            if central is not None and central.layout() is not None:
+                central.layout().activate()
+            elif top.layout() is not None:
+                top.layout().activate()
+
     img = QImage(widget.width(), widget.height(), QImage.Format_RGB32)
     widget.render(img)
     return img
+
+
+def _logical_px(canvas: Any, lx: float, ly: float) -> tuple[int, int]:
+    """論理キャンバス座標 (lx, ly) を現在のウィジェット上の整数ピクセル座標へ変換する。"""
+    wx, wy = canvas.logical_to_widget_pos(lx, ly)
+    return (int(round(wx)), int(round(wy)))
 
 
 class TestMainWindowUI(unittest.TestCase):
@@ -442,11 +458,11 @@ class TestGameCanvasRender(unittest.TestCase):
         self.engine.reset("whack", "easy")
         img = _render_widget_to_qimage(self.window.canvas)
 
-        bg = img.pixelColor(20, 20)
+        bg = img.pixelColor(*_logical_px(self.window.canvas, 20, 20))
         bg_rgb = (bg.red(), bg.green(), bg.blue())
 
         for hx, hy in WHACK_SLOT_CENTERS:
-            hole_c = img.pixelColor(hx, hy)
+            hole_c = img.pixelColor(*_logical_px(self.window.canvas, hx, hy))
             hole_rgb = (hole_c.red(), hole_c.green(), hole_c.blue())
             self.assertNotEqual(
                 hole_rgb,
@@ -458,11 +474,11 @@ class TestGameCanvasRender(unittest.TestCase):
     def test_req_006_shooting_canvas_renders_grid(self) -> None:
         """REQ-006, DES-007: シューティングモードで背景と射撃場グリッド線が描画されること。"""
         img_whack = _render_widget_to_qimage(self.window.canvas)
-        whack_bg = img_whack.pixelColor(25, 25)
+        whack_bg = img_whack.pixelColor(*_logical_px(self.window.canvas, 25, 25))
 
         self.window.mode_combo.setCurrentIndex(1)  # "shooting"
         img_shoot = _render_widget_to_qimage(self.window.canvas)
-        shoot_cell = img_shoot.pixelColor(25, 25)
+        shoot_cell = img_shoot.pixelColor(*_logical_px(self.window.canvas, 25, 25))
 
         self.assertNotEqual(
             (whack_bg.red(), whack_bg.green(), whack_bg.blue()),
@@ -471,14 +487,16 @@ class TestGameCanvasRender(unittest.TestCase):
 
         # キャンバス内部に背景セル色と異なるグリッド線ピクセルが存在することを確認
         cell_rgb = (shoot_cell.red(), shoot_cell.green(), shoot_cell.blue())
+        x_start, y_row = _logical_px(self.window.canvas, 20, 100)
+        x_end, _ = _logical_px(self.window.canvas, 700, 100)
         found_grid_line = any(
             (
-                img_shoot.pixelColor(x, 100).red(),
-                img_shoot.pixelColor(x, 100).green(),
-                img_shoot.pixelColor(x, 100).blue(),
+                img_shoot.pixelColor(x, y_row).red(),
+                img_shoot.pixelColor(x, y_row).green(),
+                img_shoot.pixelColor(x, y_row).blue(),
             )
             != cell_rgb
-            for x in range(20, 700)
+            for x in range(x_start, x_end)
         )
         self.assertTrue(found_grid_line, "Expected shooting grid lines to be rendered")
 
@@ -520,13 +538,13 @@ class TestGameCanvasRender(unittest.TestCase):
         # decoy(先頭=奥) → normal(末尾=最前面)
         self.engine.targets = [decoy_entity, normal_entity]
         img1 = _render_widget_to_qimage(self.window.canvas)
-        c1 = img1.pixelColor(300, 250)
+        c1 = img1.pixelColor(*_logical_px(self.window.canvas, 300, 250))
         self.assertEqual((c1.red(), c1.green(), c1.blue()), (0, 220, 0))
 
         # normal(先頭=奥) → decoy(末尾=最前面)
         self.engine.targets = [normal_entity, decoy_entity]
         img2 = _render_widget_to_qimage(self.window.canvas)
-        c2 = img2.pixelColor(300, 250)
+        c2 = img2.pixelColor(*_logical_px(self.window.canvas, 300, 250))
         self.assertEqual((c2.red(), c2.green(), c2.blue()), (30, 80, 255))
 
     @_isolated_qt_test
@@ -553,16 +571,24 @@ class TestGameCanvasRender(unittest.TestCase):
 
         img_full = _render_widget_to_qimage(self.window.canvas)
         gauge_y = int(round(boss.y - boss.radius - 11))
-        left_full = img_full.pixelColor(360 - 30, gauge_y)
-        right_full = img_full.pixelColor(360 + 30, gauge_y)
+        left_full = img_full.pixelColor(
+            *_logical_px(self.window.canvas, 360 - 30, gauge_y)
+        )
+        right_full = img_full.pixelColor(
+            *_logical_px(self.window.canvas, 360 + 30, gauge_y)
+        )
         self.assertGreater(left_full.red(), 180)
         self.assertGreater(right_full.red(), 180)
 
         # HPを 1/4 に減らすと右側は空ゲージ色に変化し、左側は赤系のまま残る
         boss.hp = 1
         img_damaged = _render_widget_to_qimage(self.window.canvas)
-        left_dmg = img_damaged.pixelColor(360 - 40, gauge_y)
-        right_dmg = img_damaged.pixelColor(360 + 30, gauge_y)
+        left_dmg = img_damaged.pixelColor(
+            *_logical_px(self.window.canvas, 360 - 40, gauge_y)
+        )
+        right_dmg = img_damaged.pixelColor(
+            *_logical_px(self.window.canvas, 360 + 30, gauge_y)
+        )
         self.assertGreater(left_dmg.red(), 180)
         self.assertLess(right_dmg.red(), 100)
 
@@ -619,7 +645,7 @@ class TestGameCanvasRender(unittest.TestCase):
             img = _render_widget_to_qimage(self.window.canvas)
 
         # hit スプライト色 (255, 40, 40) が描画されていること
-        center_px = img.pixelColor(140, 145)
+        center_px = img.pixelColor(*_logical_px(self.window.canvas, 140, 145))
         self.assertEqual((center_px.red(), center_px.green(), center_px.blue()), (255, 40, 40))
 
         self.assertIn("+120", drawn_texts)
@@ -633,11 +659,14 @@ class TestGameCanvasRender(unittest.TestCase):
         from PyQt5.QtWidgets import QApplication
 
         self.window.mode_combo.setCurrentIndex(1)  # "shooting"
+        # レイアウト確定後のビューポート座標を取得
+        _render_widget_to_qimage(self.window.canvas)
+        click_wx, click_wy = _logical_px(self.window.canvas, 360, 200)
 
         # 待機中（is_playing == False）の左クリックではレーザーが出ないことを確認
         idle_left_press = QMouseEvent(
             QEvent.MouseButtonPress,
-            QPoint(360, 200),
+            QPoint(click_wx, click_wy),
             Qt.LeftButton,
             Qt.LeftButton,
             Qt.NoModifier,
@@ -653,7 +682,7 @@ class TestGameCanvasRender(unittest.TestCase):
         # 右クリックではレーザーが出ないことを確認
         right_press = QMouseEvent(
             QEvent.MouseButtonPress,
-            QPoint(360, 200),
+            QPoint(click_wx, click_wy),
             Qt.RightButton,
             Qt.RightButton,
             Qt.NoModifier,
@@ -661,10 +690,10 @@ class TestGameCanvasRender(unittest.TestCase):
         QApplication.sendEvent(self.window.canvas, right_press)
         self.assertEqual(self.window.canvas.laser_remaining_ticks, 0)
 
-        # 左クリック (360, 200) -> 画面下中央 (360, 520) から垂直レーザー発射
+        # 左クリック (論理 360, 200) -> 画面下中央 (論理 360, 520) から垂直レーザー発射
         left_press = QMouseEvent(
             QEvent.MouseButtonPress,
-            QPoint(360, 200),
+            QPoint(click_wx, click_wy),
             Qt.LeftButton,
             Qt.LeftButton,
             Qt.NoModifier,
@@ -673,13 +702,14 @@ class TestGameCanvasRender(unittest.TestCase):
         self.assertEqual(self.window.canvas.laser_remaining_ticks, 5)
 
         img = _render_widget_to_qimage(self.window.canvas)
+        scan_cx, scan_y = _logical_px(self.window.canvas, 360, 350)
         cyan_xs = [
             x
-            for x in range(350, 370)
+            for x in range(scan_cx - 10, scan_cx + 10)
             if (
-                img.pixelColor(x, 350).red(),
-                img.pixelColor(x, 350).green(),
-                img.pixelColor(x, 350).blue(),
+                img.pixelColor(x, scan_y).red(),
+                img.pixelColor(x, scan_y).green(),
+                img.pixelColor(x, scan_y).blue(),
             )
             == (0, 255, 255)
         ]
@@ -691,7 +721,7 @@ class TestGameCanvasRender(unittest.TestCase):
             self.window.on_game_tick()
         self.assertEqual(self.window.canvas.laser_remaining_ticks, 1)
         img_tick4 = _render_widget_to_qimage(self.window.canvas)
-        px_tick4 = img_tick4.pixelColor(cyan_xs[0], 350)
+        px_tick4 = img_tick4.pixelColor(cyan_xs[0], scan_y)
         self.assertEqual((px_tick4.red(), px_tick4.green(), px_tick4.blue()), (0, 255, 255))
 
         # 5 tick 目で 0 になり消滅
@@ -699,7 +729,7 @@ class TestGameCanvasRender(unittest.TestCase):
         self.window.on_game_tick()
         self.assertEqual(self.window.canvas.laser_remaining_ticks, 0)
         img_tick5 = _render_widget_to_qimage(self.window.canvas)
-        px_tick5 = img_tick5.pixelColor(cyan_xs[0], 350)
+        px_tick5 = img_tick5.pixelColor(cyan_xs[0], scan_y)
         self.assertNotEqual((px_tick5.red(), px_tick5.green(), px_tick5.blue()), (0, 255, 255))
 
     @_isolated_qt_test
@@ -1106,7 +1136,7 @@ class TestResultAndGuideUI(unittest.TestCase):
         from PyQt5.QtGui import QPainter
 
         img_ready = _render_widget_to_qimage(self.window.canvas)
-        ready_px = img_ready.pixelColor(360, 260)
+        ready_px = img_ready.pixelColor(*_logical_px(self.window.canvas, 360, 260))
 
         # 実 GameEngine で 2連ヒット後に空振り（combo=0 でも max_combo=2 が保持される）して時間切れ終了
         self.engine.start_game("shooting", "easy")
@@ -1154,7 +1184,7 @@ class TestResultAndGuideUI(unittest.TestCase):
         with patch.object(QPainter, "drawText", _spy_draw_text):
             img_result = _render_widget_to_qimage(self.window.canvas)
 
-        result_px = img_result.pixelColor(360, 260)
+        result_px = img_result.pixelColor(*_logical_px(self.window.canvas, 360, 260))
         self.assertNotEqual(
             (ready_px.red(), ready_px.green(), ready_px.blue()),
             (result_px.red(), result_px.green(), result_px.blue()),
@@ -1386,6 +1416,340 @@ class TestComboGaugeUI(unittest.TestCase):
         self.window.update_status_bar()
         self.window.mode_combo.setCurrentIndex(1)
         self.assertEqual(self.window.combo_gauge.value(), 0)
+
+    @_isolated_qt_test
+    def test_req_005_req_006_combo_gauge_is_large_vertical_on_right_side_of_canvas(
+        self,
+    ) -> None:
+        """REQ-005 (AC-005-2), REQ-006 (AC-006-2, AC-006-4), DES-008 (CR-006): combo_gauge が縦向き大型サイズで GameCanvas の右隣パネルに配置され、ウィンドウ拡大に連動して縦に伸びること。"""
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QApplication, QLabel, QWidget
+
+        gauge = self.window.combo_gauge
+        self.assertEqual(gauge.orientation(), Qt.Vertical)
+        self.assertFalse(gauge.isTextVisible())
+        self.assertTrue(hasattr(self.window, "combo_panel"))
+        self.assertTrue(hasattr(self.window, "combo_bonus_label"))
+        self.assertTrue(hasattr(self.window, "combo_step_label"))
+        self.assertIsInstance(self.window.combo_panel, QWidget)
+        self.assertIsInstance(self.window.combo_bonus_label, QLabel)
+        self.assertIsInstance(self.window.combo_step_label, QLabel)
+
+        self.window.show()
+        QApplication.processEvents()
+
+        canvas_geom = self.window.canvas.geometry()
+        panel_geom = self.window.combo_panel.geometry()
+
+        # ゲーム画面の右側に並べて配置されていること
+        self.assertGreaterEqual(panel_geom.left(), canvas_geom.right())
+        self.assertLessEqual(abs(panel_geom.top() - canvas_geom.top()), 10)
+        self.assertGreaterEqual(panel_geom.height(), 500)
+
+        # 縦に大きく視認しやすい寸法であること
+        self.assertGreaterEqual(gauge.width(), 44)
+        self.assertGreaterEqual(gauge.height(), 340)
+        self.assertGreater(gauge.height(), gauge.width() * 4)
+        initial_gauge_h = gauge.height()
+
+        # 上下の横書き太字ラベル（ボーナス加算値・段階表示）が連動して更新・リセットされること
+        self.assertIn("+0", self.window.combo_bonus_label.text())
+        self.assertEqual(self.window.combo_step_label.text(), "0 / 10")
+        self.engine.combo = 4
+        self.window.update_status_bar()
+        self.assertIn("+80", self.window.combo_bonus_label.text())
+        self.assertEqual(self.window.combo_step_label.text(), "4 / 10")
+        self.engine.combo = 10
+        self.window.update_status_bar()
+        self.assertIn("MAX", self.window.combo_bonus_label.text())
+        self.assertIn("200", self.window.combo_bonus_label.text())
+        self.assertIn("10 / 10", self.window.combo_step_label.text())
+        self.assertIn("MAX", self.window.combo_step_label.text())
+        self.engine.combo = 0
+        self.window.update_status_bar()
+        self.assertIn("+0", self.window.combo_bonus_label.text())
+        self.assertEqual(self.window.combo_step_label.text(), "0 / 10")
+
+        # ウィンドウを大きくリサイズすると縦ゲージの高さもさらに大きく伸びること
+        self.window.resize(1600, 1250)
+        QApplication.processEvents()
+        self.assertGreater(gauge.height(), initial_gauge_h)
+
+
+class TestCanvasAspectRatioScaling(unittest.TestCase):
+    """T-016 (CR-005): ウィンドウ最大化・リサイズ時の 720:520 縦横比維持中央拡大描画・クリック逆変換・余白無視のテスト。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            from PyQt5.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            cls.app = app if app is not None else QApplication([])
+
+    def setUp(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) != "1":
+            return
+        from app.gui_window import MainWindow
+
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        store = HighScoreStore(Path(self.tmp_dir.name) / "highscores.json")
+        self.engine = GameEngine(highscore_store=store)
+        self.window = MainWindow(engine=self.engine)
+        self.window.has_loaded_image = True
+
+    def tearDown(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            if hasattr(self, "window"):
+                self.window.game_timer.stop()
+                self.window.close()
+            if hasattr(self, "tmp_dir"):
+                self.tmp_dir.cleanup()
+
+    @_isolated_qt_test
+    def test_req_005_req_006_nfr_001_canvas_expands_and_preserves_720x520_viewport(
+        self,
+    ) -> None:
+        """REQ-005, REQ-006, NFR-001 (CR-005 / DES-007, DES-008): GameCanvas が最小720x520で伸縮可能であり、720:520 縦横比を維持した中央ビューポートを計算すること。"""
+        from PyQt5.QtWidgets import QApplication, QSizePolicy
+
+        canvas = self.window.canvas
+        self.assertEqual(canvas.minimumWidth(), 720)
+        self.assertEqual(canvas.minimumHeight(), 520)
+        self.assertGreater(canvas.maximumWidth(), 720)
+        self.assertGreater(canvas.maximumHeight(), 520)
+        self.assertEqual(
+            canvas.sizePolicy().horizontalPolicy(), QSizePolicy.Expanding
+        )
+        self.assertEqual(
+            canvas.sizePolicy().verticalPolicy(), QSizePolicy.Expanding
+        )
+
+        # 初期サイズ (720, 520) では等倍 (scale=1.0, offset=(0, 0))
+        self.assertEqual(
+            canvas.compute_viewport(),
+            (0.0, 0.0, 720.0, 520.0, 1.0),
+        )
+
+        # 横長に拡大 (1640x1040) -> scale=2.0, view=(1440, 1040), 左右余白 offset_x=100.0
+        canvas.resize(1640, 1040)
+        ox, oy, vw, vh, scale = canvas.compute_viewport()
+        self.assertAlmostEqual(ox, 100.0)
+        self.assertAlmostEqual(oy, 0.0)
+        self.assertAlmostEqual(vw, 1440.0)
+        self.assertAlmostEqual(vh, 1040.0)
+        self.assertAlmostEqual(scale, 2.0)
+        self.assertAlmostEqual(vw / vh, 720.0 / 520.0)
+
+        # 縦長に拡大 (1440x1240) -> scale=2.0, view=(1440, 1040), 上下余白 offset_y=100.0
+        canvas.resize(1440, 1240)
+        ox2, oy2, vw2, vh2, scale2 = canvas.compute_viewport()
+        self.assertAlmostEqual(ox2, 0.0)
+        self.assertAlmostEqual(oy2, 100.0)
+        self.assertAlmostEqual(vw2, 1440.0)
+        self.assertAlmostEqual(vh2, 1040.0)
+        self.assertAlmostEqual(scale2, 2.0)
+
+        # MainWindow 自体を大きくリサイズした際に中央レイアウト内の canvas も連動拡大されること
+        self.window.show()
+        self.window.resize(1600, 1150)
+        QApplication.processEvents()
+        self.assertGreater(canvas.width(), 720)
+        self.assertGreater(canvas.height(), 520)
+
+    @_isolated_qt_test
+    def test_req_005_req_006_scaled_canvas_renders_centered_viewport_and_letterbox(
+        self,
+    ) -> None:
+        """REQ-005, REQ-006 (CR-005 / DES-007): 拡大リサイズ時にターゲット・背景が 720:520 ビューポート内へ拡大描画され、外側にレターボックス余白が描画されること。"""
+        from PyQt5.QtWidgets import QApplication
+        from app.gui_window import GameCanvas
+
+        green_pix = _make_solid_pixmap(0, 220, 0)
+        standalone_canvas = GameCanvas(engine=self.engine)
+        standalone_canvas.set_sprites(green_pix, green_pix, green_pix, green_pix)
+
+        self.engine.start_game("whack", "easy")
+        self.engine.targets = [
+            TargetEntity(
+                slot_index=4,
+                x=300.0,
+                y=250.0,
+                vx=0.0,
+                vy=0.0,
+                radius=40,
+                size_tier="normal",
+                kind="normal",
+                hp=1,
+                max_hp=1,
+                state="active",
+                remaining_ticks=30,
+            )
+        ]
+
+        # 横長拡大: 1640x1040 -> offset_x=100, offset_y=0, scale=2.0
+        standalone_canvas.resize(1640, 1040)
+        img = _render_widget_to_qimage(standalone_canvas)
+        self.assertEqual((img.width(), img.height()), (1640, 1040))
+
+        # 論理座標 (300, 250) はウィジェット座標 (100 + 300*2, 250*2) = (700, 500) に拡大描画される
+        target_px = img.pixelColor(700, 500)
+        self.assertEqual(
+            (target_px.red(), target_px.green(), target_px.blue()),
+            (0, 220, 0),
+        )
+
+        # ビューポート内側の左上 (120, 40) はモグラたたき芝生色 (46, 92, 50)
+        grass_px = img.pixelColor(120, 40)
+        self.assertEqual(
+            (grass_px.red(), grass_px.green(), grass_px.blue()),
+            (46, 92, 50),
+        )
+
+        # ビューポート外側の左右レターボックス余白 (20, 500) / (1620, 500) は暗色余白であり芝生色ではない
+        left_margin_px = img.pixelColor(20, 500)
+        right_margin_px = img.pixelColor(1620, 500)
+        self.assertNotEqual(
+            (left_margin_px.red(), left_margin_px.green(), left_margin_px.blue()),
+            (46, 92, 50),
+        )
+        self.assertEqual(
+            (left_margin_px.red(), left_margin_px.green(), left_margin_px.blue()),
+            (right_margin_px.red(), right_margin_px.green(), right_margin_px.blue()),
+        )
+        standalone_canvas.close()
+
+        # MainWindow 拡大リサイズ時にも window.canvas 上の拡大座標へ正確に描画されること
+        self.window.canvas.set_sprites(green_pix, green_pix, green_pix, green_pix)
+        self.window.show()
+        self.window.resize(1600, 1150)
+        QApplication.processEvents()
+        _, _, _, _, win_scale = self.window.canvas.compute_viewport()
+        self.assertGreater(win_scale, 1.2)
+        win_img = _render_widget_to_qimage(self.window.canvas)
+        win_target_px = win_img.pixelColor(
+            *_logical_px(self.window.canvas, 300, 250)
+        )
+        self.assertEqual(
+            (win_target_px.red(), win_target_px.green(), win_target_px.blue()),
+            (0, 220, 0),
+        )
+
+    @_isolated_qt_test
+    def test_req_005_req_006_scaled_click_inverse_maps_to_logical_coords_and_ignores_letterbox(
+        self,
+    ) -> None:
+        """REQ-005 (AC-005-2), REQ-006 (AC-006-2, AC-006-3), DES-007 (CR-005): 拡大表示時のクリック座標が論理座標へ逆変換されて当たり判定・レーザー終点と一致し、レターボックス余白クリックは無視されること。"""
+        from PyQt5.QtCore import QEvent, QPoint, Qt
+        from PyQt5.QtGui import QMouseEvent
+        from PyQt5.QtWidgets import QApplication
+
+        # シューティング・中級（空振りすると -20 点＆コンボ 0 になる設定）で開始
+        self.window.mode_combo.setCurrentIndex(1)  # "shooting"
+        self.window.difficulty_combo.setCurrentIndex(1)  # "normal"
+        self.window.start_button.click()
+        self.window.game_timer.stop()
+
+        canvas = self.window.canvas
+        # 1640x1040 -> offset_x=100.0, offset_y=0.0, scale=2.0
+        canvas.resize(1640, 1040)
+
+        # 座標逆変換メソッドの直接検証
+        self.assertIsNone(canvas.widget_to_logical_pos(40.0, 240.0))
+        self.assertIsNone(canvas.widget_to_logical_pos(1600.0, 240.0))
+        mapped = canvas.widget_to_logical_pos(380.0, 240.0)
+        self.assertIsNotNone(mapped)
+        assert mapped is not None
+        self.assertAlmostEqual(mapped[0], 140.0)
+        self.assertAlmostEqual(mapped[1], 120.0)
+
+        # 論理座標 (140, 120), radius=40 に通常ターゲットを配置（逆変換なしだと (380, 240) は完全に外れる）
+        target = TargetEntity(
+            slot_index=None,
+            x=140.0,
+            y=120.0,
+            vx=0.0,
+            vy=0.0,
+            radius=40,
+            size_tier="normal",
+            kind="normal",
+            hp=1,
+            max_hp=1,
+            state="active",
+            remaining_ticks=40,
+        )
+        self.engine.targets = [target]
+
+        # 拡大画面上のターゲット中心 (100 + 140*2, 120*2) = (380, 240) を左クリック -> ヒット＆論理終点へレーザー発射
+        scaled_hit_ev = QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPoint(380, 240),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(canvas, scaled_hit_ev)
+
+        self.assertEqual(target.state, "hit")
+        self.assertEqual(self.engine.combo, 1)
+        self.assertGreater(self.engine.score, 0)
+        self.assertIsNotNone(canvas.laser_target)
+        assert canvas.laser_target is not None
+        self.assertAlmostEqual(canvas.laser_target[0], 140.0)
+        self.assertAlmostEqual(canvas.laser_target[1], 120.0)
+
+        # 左右レターボックス余白 (40, 240) および (1600, 240) をクリック -> 無視され、空振り減点・コンボリセット・レーザー発射が起きないこと
+        canvas.clear_effects()
+        score_after_hit = self.engine.score
+        for margin_x in (40, 1600):
+            margin_ev = QMouseEvent(
+                QEvent.MouseButtonPress,
+                QPoint(margin_x, 240),
+                Qt.LeftButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            QApplication.sendEvent(canvas, margin_ev)
+
+        self.assertEqual(self.engine.combo, 1)
+        self.assertEqual(self.engine.score, score_after_hit)
+        self.assertIsNone(canvas.laser_target)
+
+    @_isolated_qt_test
+    def test_req_005_req_006_initial_show_adjusts_window_height_to_eliminate_horizontal_letterbox(
+        self,
+    ) -> None:
+        """REQ-005, REQ-006 (CR-005 / DES-008): 初回 show() 時に上部バーの横幅で canvas 幅が 720px を超える場合、初期ウィンドウ高さが 720:520 比率に自動調整されて左右黒帯余白がなくなること。"""
+        from PyQt5.QtWidgets import QApplication
+
+        # 低DPI環境でも確実に canvas.width() > 720 になるよう最低幅 900px を保証
+        self.window.rule_guide_label.setMinimumWidth(900)
+        self.window.show()
+        QApplication.processEvents()
+
+        canvas = self.window.canvas
+        self.assertGreater(canvas.width(), 720)
+        ox, oy, vw, vh, scale = canvas.compute_viewport()
+        self.assertGreater(scale, 1.0)
+        self.assertLess(
+            ox,
+            1.0,
+            f"Expected horizontal letterbox margin < 1px on initial show, got ox={ox} (canvas={canvas.width()}x{canvas.height()})",
+        )
+        self.assertLess(
+            oy,
+            1.0,
+            f"Expected vertical letterbox margin < 1px on initial show, got oy={oy} (canvas={canvas.width()}x{canvas.height()})",
+        )
+        self.assertAlmostEqual(vw / vh, 720.0 / 520.0, places=3)
+
+        # 左端付近 (4, height // 2) もレターボックス黒帯ではなくモグラたたき芝生色 (46, 92, 50) であること
+        img = _render_widget_to_qimage(canvas)
+        left_edge_px = img.pixelColor(4, canvas.height() // 2)
+        self.assertEqual(
+            (left_edge_px.red(), left_edge_px.green(), left_edge_px.blue()),
+            (46, 92, 50),
+        )
 
 
 def _run_worker_loop() -> None:

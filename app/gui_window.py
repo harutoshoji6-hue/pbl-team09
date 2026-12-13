@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PyQt5.QtCore import QPoint, QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QCloseEvent,
     QColor,
@@ -17,8 +17,10 @@ from PyQt5.QtGui import (
     QPaintEvent,
     QPen,
     QPixmap,
+    QShowEvent,
 )
 from PyQt5.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -27,6 +29,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -36,6 +39,7 @@ from app.image_processor import TargetSprites, build_target_sprites, load_image
 
 CANVAS_WIDTH = 720
 CANVAS_HEIGHT = 520
+LETTERBOX_COLOR = QColor(18, 22, 30)
 
 TIMER_INTERVAL_MS = 50  # 20 FPS
 DT_SEC = 0.05
@@ -68,30 +72,62 @@ def _combo_gauge_tier(combo: int) -> int:
     return 3
 
 
-def _combo_gauge_stylesheet(tier: int) -> str:
-    """コンボティア別の QProgressBar スタイルシートを返す。"""
+def _combo_tier_palette(tier: int) -> tuple[str, str, str, str]:
+    """ティア別の (border_hex, bg_hex, chunk_hex, text_hex) を返す。"""
     if tier == 0:
-        border, bg, fg, chunk = "#546e7a", "#263238", "#cfd8dc", "#607d8b"
-    elif tier == 1:
-        border, bg, fg, chunk = "#00acc1", "#182832", "#ffffff", "#00bcd4"
-    elif tier == 2:
-        border, bg, fg, chunk = "#fb8c00", "#2c1e12", "#ffffff", "#ff9800"
-    else:
-        border, bg, fg, chunk = "#ffab00", "#3a2e00", "#1a1a1a", "#ffd700"
+        return ("#546e7a", "#1c262b", "#607d8b", "#b0bec5")
+    if tier == 1:
+        return ("#00bcd4", "#10222e", "#00e5ff", "#4dd0e1")
+    if tier == 2:
+        return ("#fb8c00", "#26180c", "#ff9100", "#ffb74d")
+    return ("#ffd700", "#2e2400", "#ffd700", "#ffd700")
 
+
+def _combo_gauge_stylesheet(tier: int) -> str:
+    """コンボティア別の縦置き大型 QProgressBar スタイルシートを返す。"""
+    border, bg, chunk, fg = _combo_tier_palette(tier)
     return (
         f"QProgressBar {{"
-        f" border: 2px solid {border};"
-        f" border-radius: 6px;"
+        f" border: 3px solid {border};"
+        f" border-radius: 8px;"
         f" background-color: {bg};"
         f" color: {fg};"
         f" font-weight: bold;"
-        f" font-size: 13px;"
         f" text-align: center;"
         f"}}"
         f"QProgressBar::chunk {{"
         f" background-color: {chunk};"
-        f" border-radius: 4px;"
+        f" border-radius: 5px;"
+        f" margin: 1px;"
+        f"}}"
+    )
+
+
+def _combo_panel_stylesheet(tier: int) -> str:
+    """ゲーム画面右隣のコンボゲージ専用サイドパネルのスタイルシートを返す。"""
+    border, _, _, _ = _combo_tier_palette(tier)
+    panel_bg = "#282005" if tier >= 3 else "#141a24"
+    border_px = 3 if tier >= 3 else 2
+    return (
+        f"QWidget#comboPanel {{"
+        f" background-color: {panel_bg};"
+        f" border: {border_px}px solid {border};"
+        f" border-radius: 10px;"
+        f"}}"
+    )
+
+
+def _combo_bonus_label_stylesheet(tier: int) -> str:
+    """コンボボーナス加算値ラベルのスタイルシートを返す。"""
+    _, _, _, text_color = _combo_tier_palette(tier)
+    font_px = 19 if tier >= 3 else 18
+    return (
+        f"QLabel {{"
+        f" color: {text_color};"
+        f" font-size: {font_px}px;"
+        f" font-weight: bold;"
+        f" border: none;"
+        f" background: transparent;"
         f"}}"
     )
 
@@ -151,7 +187,11 @@ class GameCanvas(QWidget):
     ) -> None:
         super().__init__(parent)
         self.engine = engine
-        self.setFixedSize(width, height)
+        self.logical_width: int = int(width)
+        self.logical_height: int = int(height)
+        self.setMinimumSize(self.logical_width, self.logical_height)
+        self.resize(self.logical_width, self.logical_height)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         self._sprites: dict[str, QPixmap | None] = {
             "normal": None,
@@ -161,6 +201,54 @@ class GameCanvas(QWidget):
         }
         self.laser_target: tuple[float, float] | None = None
         self.laser_remaining_ticks: int = 0
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        """初期・推奨サイズとして論理キャンバス寸法 (720×520) を返す。"""
+        return QSize(self.logical_width, self.logical_height)
+
+    def compute_viewport(self) -> tuple[float, float, float, float, float]:
+        """現在のウィジェット寸法内で 720:520 縦横比を維持した最大中央ビューポート (offset_x, offset_y, view_w, view_h, scale) を返す（CR-005 / DES-007）。"""
+        actual_w = max(1.0, float(self.width()))
+        actual_h = max(1.0, float(self.height()))
+        lw = float(self.logical_width)
+        lh = float(self.logical_height)
+        scale = min(actual_w / lw, actual_h / lh)
+        view_w = lw * scale
+        view_h = lh * scale
+        offset_x = (actual_w - view_w) * 0.5
+        offset_y = (actual_h - view_h) * 0.5
+        return (offset_x, offset_y, view_w, view_h, scale)
+
+    def widget_to_logical_pos(
+        self,
+        wx: float,
+        wy: float,
+    ) -> tuple[float, float] | None:
+        """ウィジェット座標 (wx, wy) を論理座標 (0..720, 0..520) へ逆変換する。レターボックス余白外は None を返す（CR-005 / DES-007）。"""
+        offset_x, offset_y, view_w, view_h, scale = self.compute_viewport()
+        if scale <= 0.0:
+            return None
+        if (
+            wx < offset_x
+            or wx > offset_x + view_w
+            or wy < offset_y
+            or wy > offset_y + view_h
+        ):
+            return None
+        lx = (wx - offset_x) / scale
+        ly = (wy - offset_y) / scale
+        lx = min(max(0.0, lx), float(self.logical_width))
+        ly = min(max(0.0, ly), float(self.logical_height))
+        return (lx, ly)
+
+    def logical_to_widget_pos(
+        self,
+        lx: float,
+        ly: float,
+    ) -> tuple[float, float]:
+        """論理座標 (lx, ly) を現在のビューポート上のウィジェット座標 (wx, wy) へ順変換する（CR-005 / DES-007）。"""
+        offset_x, offset_y, _, _, scale = self.compute_viewport()
+        return (offset_x + float(lx) * scale, offset_y + float(ly) * scale)
 
     def set_sprites(
         self,
@@ -196,17 +284,29 @@ class GameCanvas(QWidget):
         self.laser_target = None
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        """左クリック座標を MainWindow へ通知する（DES-007）。"""
+        """左クリック座標を論理座標へ逆変換して MainWindow へ通知する（レターボックス余白外は無視 / DES-007）。"""
         if event.button() == Qt.LeftButton:
             pos = event.pos()
-            self.clicked.emit(float(pos.x()), float(pos.y()))
+            logical_pos = self.widget_to_logical_pos(float(pos.x()), float(pos.y()))
+            if logical_pos is not None:
+                self.clicked.emit(logical_pos[0], logical_pos[1])
         super().mousePressEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802, ARG002
-        """モード別背景・ターゲット群（先頭→末尾順）・強敵HPゲージ・レーザーを描画する。"""
+        """720:520 縦横比維持の中央ビューポート内にモード別背景・ターゲット群・強敵HPゲージ・レーザー・リザルトを描画する。"""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        offset_x, offset_y, view_w, view_h, scale = self.compute_viewport()
+        if offset_x > 0.0 or offset_y > 0.0:
+            painter.fillRect(self.rect(), LETTERBOX_COLOR)
+
+        painter.save()
+        painter.setClipRect(QRectF(offset_x, offset_y, view_w, view_h))
+        if offset_x != 0.0 or offset_y != 0.0 or scale != 1.0:
+            painter.translate(offset_x, offset_y)
+            painter.scale(scale, scale)
 
         mode = getattr(self.engine, "mode", "whack") if self.engine is not None else "whack"
         if mode == "shooting":
@@ -228,6 +328,7 @@ class GameCanvas(QWidget):
         if self._is_result_state():
             self._draw_result_overlay(painter)
 
+        painter.restore()
         painter.end()
 
     def _is_result_state(self) -> bool:
@@ -240,7 +341,8 @@ class GameCanvas(QWidget):
 
     def _draw_whack_background(self, painter: QPainter) -> None:
         """モグラたたきモードの芝生背景と 3×3 の穴を描画する（REQ-005）。"""
-        painter.fillRect(self.rect(), QColor(46, 92, 50))
+        logical_rect = QRect(0, 0, self.logical_width, self.logical_height)
+        painter.fillRect(logical_rect, QColor(46, 92, 50))
 
         hole_fill = QColor(24, 34, 24)
         hole_rim_pen = QPen(QColor(95, 138, 98), 3)
@@ -256,9 +358,9 @@ class GameCanvas(QWidget):
 
     def _draw_shooting_background(self, painter: QPainter) -> None:
         """シューティングモードの暗色背景とグリッド・外周10px境界を描画する（REQ-006）。"""
-        w = self.width()
-        h = self.height()
-        painter.fillRect(self.rect(), QColor(15, 22, 38))
+        w = self.logical_width
+        h = self.logical_height
+        painter.fillRect(QRect(0, 0, w, h), QColor(15, 22, 38))
 
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, False)
@@ -381,7 +483,7 @@ class GameCanvas(QWidget):
         laser_target: tuple[float, float],
     ) -> None:
         """画面下部中央 (W // 2, H) からクリック座標までシアン色・幅4pxのレーザーを描画する（AC-006-3）。"""
-        origin = QPoint(self.width() // 2, self.height())
+        origin = QPoint(self.logical_width // 2, self.logical_height)
         end = QPoint(int(round(laser_target[0])), int(round(laser_target[1])))
 
         painter.save()
@@ -393,8 +495,8 @@ class GameCanvas(QWidget):
 
     def _draw_result_overlay(self, painter: QPainter) -> None:
         """終了状態（RESULT）のリザルトオーバーレイを描画する（AC-005-4, AC-006-5 / DES-007）。"""
-        w = self.width()
-        h = self.height()
+        w = self.logical_width
+        h = self.logical_height
         score = int(getattr(self.engine, "score", 0))
         max_combo = int(getattr(self.engine, "max_combo", 0))
         is_new_highscore = bool(getattr(self.engine, "is_new_highscore", False))
@@ -402,7 +504,7 @@ class GameCanvas(QWidget):
         painter.save()
 
         # キャンバス全体の半透明暗転ヴェール
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 155))
+        painter.fillRect(QRect(0, 0, w, h), QColor(0, 0, 0, 155))
 
         # 中央リザルトパネル
         panel_w = 480
@@ -492,6 +594,7 @@ class MainWindow(QMainWindow):
         self.has_loaded_image: bool = False
         self._loaded_bgr: np.ndarray | None = None
         self._last_combo_tier: int | None = None
+        self._initial_aspect_adjusted: bool = False
 
         self.game_timer = QTimer(self)
         self.game_timer.setInterval(TIMER_INTERVAL_MS)
@@ -538,21 +641,13 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(controls_layout)
 
-        # ⑥ ステータス・スコア表示バー（スコア・ハイスコア・コンボ・残り時間は 18px 太字強調＋コンボゲージ併設）
+        # ⑥ ステータス・スコア表示バー（スコア・ハイスコア・コンボ・残り時間は 18px 太字強調）
         status_layout = QHBoxLayout()
         status_layout.setSpacing(12)
         self.status_label = QLabel("画像状態: 未選択", self)
         self.score_label = QLabel("スコア: 0", self)
         self.highscore_label = QLabel("ハイスコア: 0", self)
         self.combo_label = QLabel("コンボ: 0", self)
-
-        self.combo_gauge = QProgressBar(self)
-        self.combo_gauge.setRange(0, COMBO_GAUGE_MAX)
-        self.combo_gauge.setValue(0)
-        self.combo_gauge.setTextVisible(True)
-        self.combo_gauge.setAlignment(Qt.AlignCenter)
-        self.combo_gauge.setFixedSize(120, 24)
-
         self.time_label = QLabel("残り: 30.0秒", self)
 
         score_bar_font = QFont()
@@ -570,7 +665,6 @@ class MainWindow(QMainWindow):
         status_layout.addWidget(self.score_label)
         status_layout.addWidget(self.highscore_label)
         status_layout.addWidget(self.combo_label)
-        status_layout.addWidget(self.combo_gauge)
         status_layout.addWidget(self.time_label)
 
         root_layout.addLayout(status_layout)
@@ -580,14 +674,64 @@ class MainWindow(QMainWindow):
         self.rule_guide_label.setWordWrap(False)
         root_layout.addWidget(self.rule_guide_label)
 
-        # ⑦ ゲームキャンバス（720×520 座標系を維持）
+        # ⑦ ゲームキャンバス ＋ 右側・大型縦置きコンボゲージパネル（CR-005, CR-006 / DES-007, DES-008）
+        game_area_layout = QHBoxLayout()
+        game_area_layout.setSpacing(10)
+
         self.canvas = GameCanvas(
             engine=self.engine,
             width=CANVAS_WIDTH,
             height=CANVAS_HEIGHT,
             parent=self,
         )
-        root_layout.addWidget(self.canvas)
+        game_area_layout.addWidget(self.canvas, stretch=1)
+
+        self.combo_panel = QWidget(self)
+        self.combo_panel.setObjectName("comboPanel")
+        self.combo_panel.setAttribute(Qt.WA_StyledBackground, True)
+        self.combo_panel.setFixedWidth(108)
+        self.combo_panel.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+
+        combo_panel_layout = QVBoxLayout(self.combo_panel)
+        combo_panel_layout.setContentsMargins(10, 10, 10, 10)
+        combo_panel_layout.setSpacing(6)
+
+        self.combo_title_label = QLabel("コンボ\nボーナス", self.combo_panel)
+        self.combo_title_label.setAlignment(Qt.AlignCenter)
+        self.combo_title_label.setStyleSheet(
+            "QLabel { color: #cfd8dc; font-size: 13px; font-weight: bold;"
+            " border: none; background: transparent; }"
+        )
+        combo_panel_layout.addWidget(self.combo_title_label)
+
+        self.combo_bonus_label = QLabel("+0", self.combo_panel)
+        self.combo_bonus_label.setAlignment(Qt.AlignCenter)
+        combo_panel_layout.addWidget(self.combo_bonus_label)
+
+        self.combo_gauge = QProgressBar(self.combo_panel)
+        self.combo_gauge.setOrientation(Qt.Vertical)
+        self.combo_gauge.setRange(0, COMBO_GAUGE_MAX)
+        self.combo_gauge.setValue(0)
+        self.combo_gauge.setTextVisible(False)
+        self.combo_gauge.setFixedWidth(52)
+        self.combo_gauge.setMinimumHeight(340)
+        self.combo_gauge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        combo_panel_layout.addWidget(
+            self.combo_gauge,
+            stretch=1,
+            alignment=Qt.AlignHCenter,
+        )
+
+        self.combo_step_label = QLabel(f"0 / {COMBO_GAUGE_MAX}", self.combo_panel)
+        self.combo_step_label.setAlignment(Qt.AlignCenter)
+        self.combo_step_label.setStyleSheet(
+            "QLabel { color: #eceff1; font-size: 13px; font-weight: bold;"
+            " border: none; background: transparent; }"
+        )
+        combo_panel_layout.addWidget(self.combo_step_label)
+
+        game_area_layout.addWidget(self.combo_panel, stretch=0)
+        root_layout.addLayout(game_area_layout, stretch=1)
 
     def _connect_signals(self) -> None:
         self.load_image_button.clicked.connect(self.on_load_image_clicked)
@@ -599,6 +743,47 @@ class MainWindow(QMainWindow):
         self.effect_combo.currentIndexChanged.connect(self.on_effect_changed)
         self.canvas.clicked.connect(self.on_canvas_clicked)
         self.game_timer.timeout.connect(self.on_game_tick)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        """初回表示時に上部バー横幅でキャンバスが横長になっている場合、720:520 比率に初期高さを自動調整する（CR-005 / DES-008）。"""
+        super().showEvent(event)
+        if self._initial_aspect_adjusted:
+            return
+        self._initial_aspect_adjusted = True
+
+        if self.isMaximized() or self.isFullScreen():
+            return
+
+        central = self.centralWidget()
+        if central is not None and central.layout() is not None:
+            central.layout().activate()
+
+        canvas_w = self.canvas.width()
+        canvas_h = self.canvas.height()
+        if (
+            canvas_w > self.canvas.logical_width
+            and canvas_h <= self.canvas.logical_height
+        ):
+            ideal_canvas_h = int(
+                round(
+                    canvas_w
+                    * float(self.canvas.logical_height)
+                    / float(self.canvas.logical_width)
+                )
+            )
+            overhead_h = max(0, self.height() - canvas_h)
+            target_win_h = ideal_canvas_h + overhead_h
+
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                avail_h = screen.availableGeometry().height()
+                max_win_h = max(self.height(), avail_h - 40)
+                target_win_h = min(target_win_h, max_win_h)
+
+            if target_win_h > self.height():
+                self.resize(self.width(), target_win_h)
+                if central is not None and central.layout() is not None:
+                    central.layout().activate()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         """ウィンドウ終了時にゲームループタイマーを確実に停止する。"""
@@ -735,16 +920,23 @@ class MainWindow(QMainWindow):
         self.time_label.setText(f"残り: {remaining_sec:.1f}秒")
 
     def _update_combo_gauge(self, combo: int) -> None:
-        """コンボ数に応じてコンボゲージ (0〜10) の値・ボーナス表記・段階色を更新する（CR-004）。"""
+        """コンボ数に応じて右側大型縦置きコンボゲージ (0〜10)・ボーナス表記・段階色を更新する（CR-004, CR-006）。"""
         clamped = min(max(0, combo), COMBO_GAUGE_MAX)
         self.combo_gauge.setValue(clamped)
 
         if combo >= COMBO_GAUGE_MAX:
             self.combo_gauge.setFormat("MAX +200!")
+            self.combo_bonus_label.setText("MAX!\n+200")
+            self.combo_step_label.setText(f"{COMBO_GAUGE_MAX} / {COMBO_GAUGE_MAX} MAX")
         else:
-            self.combo_gauge.setFormat(f"+{clamped * 20}")
+            bonus_text = f"+{clamped * 20}"
+            self.combo_gauge.setFormat(bonus_text)
+            self.combo_bonus_label.setText(bonus_text)
+            self.combo_step_label.setText(f"{clamped} / {COMBO_GAUGE_MAX}")
 
         tier = _combo_gauge_tier(combo)
         if tier != self._last_combo_tier:
             self._last_combo_tier = tier
             self.combo_gauge.setStyleSheet(_combo_gauge_stylesheet(tier))
+            self.combo_panel.setStyleSheet(_combo_panel_stylesheet(tier))
+            self.combo_bonus_label.setStyleSheet(_combo_bonus_label_stylesheet(tier))
