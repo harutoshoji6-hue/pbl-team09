@@ -118,6 +118,8 @@ def _make_mock_engine(highscores: dict[tuple[str, str], int] | None = None) -> M
     engine.canvas_height = 520
     engine.score = 0
     engine.combo = 0
+    engine.max_combo = 0
+    engine.is_new_highscore = False
     engine.remaining_sec = 30.0
     engine.is_playing = False
     engine.mode = "whack"
@@ -129,6 +131,8 @@ def _make_mock_engine(highscores: dict[tuple[str, str], int] | None = None) -> M
         engine.difficulty = difficulty
         engine.score = 0
         engine.combo = 0
+        engine.max_combo = 0
+        engine.is_new_highscore = False
         engine.remaining_sec = 30.0
         engine.is_playing = False
         engine.targets = []
@@ -138,6 +142,8 @@ def _make_mock_engine(highscores: dict[tuple[str, str], int] | None = None) -> M
         engine.difficulty = difficulty
         engine.score = 0
         engine.combo = 0
+        engine.max_combo = 0
+        engine.is_new_highscore = False
         engine.remaining_sec = duration_sec
         engine.is_playing = True
         engine.targets = []
@@ -988,6 +994,223 @@ class TestAppEntryAndWiring(unittest.TestCase):
         self.assertFalse(self.window.game_timer.isActive())
         self.assertEqual(self.store.get("whack", "easy"), final_score)
         self.assertTrue(self.highscore_path.is_file())
+
+
+class TestResultAndGuideUI(unittest.TestCase):
+    """T-014 (CR-002): リザルトオーバーレイ・スコア18px太字強調・常時1行ルールガイドUIのテスト。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            from PyQt5.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            cls.app = app if app is not None else QApplication([])
+
+    def setUp(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) != "1":
+            return
+        from app.gui_window import MainWindow
+
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.store = HighScoreStore(Path(self.tmp_dir.name) / "highscores.json")
+        self.engine = GameEngine(highscore_store=self.store)
+        self.window = MainWindow(engine=self.engine)
+        self.window.has_loaded_image = True
+
+    def tearDown(self) -> None:
+        if os.environ.get(_WORKER_ENV_FLAG) == "1":
+            if hasattr(self, "window"):
+                self.window.game_timer.stop()
+                self.window.close()
+            if hasattr(self, "tmp_dir"):
+                self.tmp_dir.cleanup()
+
+    @_isolated_qt_test
+    def test_req_005_req_006_score_bar_labels_use_18px_bold_font(self) -> None:
+        """REQ-005, REQ-006, REQ-008 (CR-002 / DES-008): ⑥バーのスコア・ハイスコア・コンボ・残り時間が18px以上の太字で表示されること。"""
+        for label in (
+            self.window.score_label,
+            self.window.highscore_label,
+            self.window.combo_label,
+            self.window.time_label,
+        ):
+            font = label.font()
+            self.assertTrue(font.bold(), f"Expected bold font on {label.text()!r}")
+            self.assertGreaterEqual(
+                font.pixelSize(),
+                18,
+                f"Expected >= 18px font on {label.text()!r}, got {font.pixelSize()}",
+            )
+
+    @_isolated_qt_test
+    def test_req_003_req_004_req_005_always_visible_rule_guide_label(self) -> None:
+        """REQ-003, REQ-004, REQ-005 (CR-002 / DES-008): 常時表示の1行ルールガイドラベルが配置され、720x520キャンバス寸法が維持されること。"""
+        from PyQt5.QtWidgets import QLabel
+
+        self.assertTrue(hasattr(self.window, "rule_guide_label"))
+        guide = self.window.rule_guide_label
+        self.assertIsInstance(guide, QLabel)
+        self.assertFalse(guide.isHidden())
+        self.assertFalse(guide.wordWrap())
+
+        text = guide.text()
+        for keyword in (
+            "通常",
+            "金枠",
+            "100",
+            "コンボ",
+            "ニセモノ",
+            "青枠",
+            "-150",
+            "強敵",
+            "王冠",
+            "赤枠",
+            "500",
+        ):
+            self.assertIn(keyword, text)
+
+        self.assertEqual(self.window.canvas.width(), 720)
+        self.assertEqual(self.window.canvas.height(), 520)
+
+    @_isolated_qt_test
+    def test_req_005_ac_005_4_result_overlay_not_shown_before_or_during_play(self) -> None:
+        """REQ-005 (AC-005-4), DES-007: 待機中（remaining_sec=30.0）およびプレイ中はリザルトオーバーレイが描画されないこと。"""
+        from PyQt5.QtGui import QPainter
+
+        drawn_texts: list[str] = []
+        orig_draw_text = QPainter.drawText
+
+        def _spy_draw_text(painter: QPainter, *args: Any, **kwargs: Any) -> Any:
+            for arg in args:
+                if isinstance(arg, str):
+                    drawn_texts.append(arg)
+            return orig_draw_text(painter, *args, **kwargs)
+
+        with patch.object(QPainter, "drawText", _spy_draw_text):
+            # 待機中 (is_playing=False, remaining_sec=30.0)
+            _render_widget_to_qimage(self.window.canvas)
+
+            # プレイ中 (is_playing=True, remaining_sec=12.0)
+            self.engine.start_game("whack", "easy")
+            self.engine.remaining_sec = 12.0
+            _render_widget_to_qimage(self.window.canvas)
+
+        joined = " | ".join(drawn_texts)
+        self.assertNotIn("もう一度プレイ", joined)
+        self.assertNotIn("NEW HIGH SCORE!", joined)
+
+    @_isolated_qt_test
+    def test_req_005_ac_005_4_req_006_ac_006_5_result_overlay_with_new_highscore(self) -> None:
+        """REQ-005 (AC-005-4), REQ-006 (AC-006-5), DES-007: 0.0秒終了かつハイスコア更新時に、最終スコア・最大コンボ・NEW HIGH SCORE!・リトライ案内が描画されること。"""
+        from PyQt5.QtGui import QPainter
+
+        img_ready = _render_widget_to_qimage(self.window.canvas)
+        ready_px = img_ready.pixelColor(360, 260)
+
+        # 実 GameEngine で 2連ヒット後に空振り（combo=0 でも max_combo=2 が保持される）して時間切れ終了
+        self.engine.start_game("shooting", "easy")
+        for idx in range(2):
+            self.engine.targets.append(
+                TargetEntity(
+                    slot_index=None,
+                    x=200.0 + idx * 120.0,
+                    y=220.0,
+                    vx=0.0,
+                    vy=0.0,
+                    radius=50,
+                    size_tier="large",
+                    kind="normal",
+                    hp=1,
+                    max_hp=1,
+                    state="active",
+                    remaining_ticks=40,
+                )
+            )
+            self.engine.handle_click(200.0 + idx * 120.0, 220.0)
+
+        # 空振りで現在コンボが0になっても max_combo=2 が残る
+        self.engine.handle_click(10.0, 10.0)
+        self.assertEqual(self.engine.combo, 0)
+        self.assertEqual(self.engine.max_combo, 2)
+        expected_score = self.engine.score
+        self.assertGreater(expected_score, 0)
+
+        self.engine.remaining_sec = 0.05
+        self.window.on_game_tick()
+        self.assertFalse(self.engine.is_playing)
+        self.assertEqual(self.engine.remaining_sec, 0.0)
+        self.assertTrue(self.engine.is_new_highscore)
+
+        drawn_texts: list[str] = []
+        orig_draw_text = QPainter.drawText
+
+        def _spy_draw_text(painter: QPainter, *args: Any, **kwargs: Any) -> Any:
+            for arg in args:
+                if isinstance(arg, str):
+                    drawn_texts.append(arg)
+            return orig_draw_text(painter, *args, **kwargs)
+
+        with patch.object(QPainter, "drawText", _spy_draw_text):
+            img_result = _render_widget_to_qimage(self.window.canvas)
+
+        result_px = img_result.pixelColor(360, 260)
+        self.assertNotEqual(
+            (ready_px.red(), ready_px.green(), ready_px.blue()),
+            (result_px.red(), result_px.green(), result_px.blue()),
+            "Expected semi-transparent result overlay panel to change canvas center pixels",
+        )
+
+        joined = " | ".join(drawn_texts)
+        self.assertIn(str(expected_score), joined)
+        self.assertIn("最大コンボ: 2", joined)
+        self.assertIn("NEW HIGH SCORE!", joined)
+        self.assertIn("ゲーム開始！", joined)
+        self.assertIn("もう一度プレイ", joined)
+
+    @_isolated_qt_test
+    def test_req_005_ac_005_4_req_006_ac_006_5_result_overlay_without_new_highscore_and_clears_on_restart(
+        self,
+    ) -> None:
+        """REQ-005 (AC-005-4), REQ-006 (AC-006-5), DES-007: ハイスコア未更新時は NEW HIGH SCORE! を表示せず、再スタートでオーバーレイが消えること。"""
+        from PyQt5.QtGui import QPainter
+
+        self.store.update_if_higher("whack", "easy", 5000)
+        self.engine.start_game("whack", "easy")
+        self.engine.score = 420
+        self.engine.max_combo = 3
+        self.engine.remaining_sec = 0.05
+        self.window.on_game_tick()
+
+        self.assertFalse(self.engine.is_playing)
+        self.assertFalse(self.engine.is_new_highscore)
+
+        drawn_texts: list[str] = []
+        orig_draw_text = QPainter.drawText
+
+        def _spy_draw_text(painter: QPainter, *args: Any, **kwargs: Any) -> Any:
+            for arg in args:
+                if isinstance(arg, str):
+                    drawn_texts.append(arg)
+            return orig_draw_text(painter, *args, **kwargs)
+
+        with patch.object(QPainter, "drawText", _spy_draw_text):
+            _render_widget_to_qimage(self.window.canvas)
+
+        joined = " | ".join(drawn_texts)
+        self.assertIn("420", joined)
+        self.assertIn("最大コンボ: 3", joined)
+        self.assertNotIn("NEW HIGH SCORE!", joined)
+        self.assertIn("もう一度プレイ", joined)
+
+        # ⑤「ゲーム開始！」押下で再スタートするとオーバーレイが解除される
+        drawn_texts.clear()
+        self.window.start_button.click()
+        self.window.game_timer.stop()
+        with patch.object(QPainter, "drawText", _spy_draw_text):
+            _render_widget_to_qimage(self.window.canvas)
+
+        self.assertNotIn("もう一度プレイ", " | ".join(drawn_texts))
 
 
 def _run_worker_loop() -> None:

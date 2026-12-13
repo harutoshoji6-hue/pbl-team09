@@ -45,6 +45,13 @@ LASER_DISPLAY_TICKS = 5  # 0.25秒 (@20FPS)
 
 SHOOTING_GRID_STEP = 60
 
+SCORE_BAR_FONT_PX = 18
+RULE_GUIDE_TEXT = (
+    "【ルール】通常(金枠): +100点＋コンボ ｜ "
+    "ニセモノ(青枠): -150点＆コンボ0 ｜ "
+    "強敵(王冠＋二重赤枠): 複数回ヒットで+500点"
+)
+
 IMAGE_FILE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"
 
 MODE_OPTIONS: list[tuple[str, str]] = [
@@ -177,7 +184,18 @@ class GameCanvas(QWidget):
         ):
             self._draw_laser(painter, self.laser_target)
 
+        if self._is_result_state():
+            self._draw_result_overlay(painter)
+
         painter.end()
+
+    def _is_result_state(self) -> bool:
+        """終了・リザルト表示状態（not is_playing and remaining_sec <= 0.0）かを判定する。"""
+        if self.engine is None:
+            return False
+        is_playing = bool(getattr(self.engine, "is_playing", False))
+        remaining_sec = float(getattr(self.engine, "remaining_sec", 30.0))
+        return (not is_playing) and (remaining_sec <= 0.0)
 
     def _draw_whack_background(self, painter: QPainter) -> None:
         """モグラたたきモードの芝生背景と 3×3 の穴を描画する（REQ-005）。"""
@@ -332,6 +350,93 @@ class GameCanvas(QWidget):
         painter.drawLine(origin, end)
         painter.restore()
 
+    def _draw_result_overlay(self, painter: QPainter) -> None:
+        """終了状態（RESULT）のリザルトオーバーレイを描画する（AC-005-4, AC-006-5 / DES-007）。"""
+        w = self.width()
+        h = self.height()
+        score = int(getattr(self.engine, "score", 0))
+        max_combo = int(getattr(self.engine, "max_combo", 0))
+        is_new_highscore = bool(getattr(self.engine, "is_new_highscore", False))
+
+        painter.save()
+
+        # キャンバス全体の半透明暗転ヴェール
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 155))
+
+        # 中央リザルトパネル
+        panel_w = 480
+        panel_h = 310
+        panel_x = (w - panel_w) // 2
+        panel_y = (h - panel_h) // 2
+        panel_rect = QRect(panel_x, panel_y, panel_w, panel_h)
+
+        painter.setPen(QPen(QColor(255, 215, 0), 3))
+        painter.setBrush(QColor(20, 28, 45, 235))
+        painter.drawRoundedRect(panel_rect, 14, 14)
+
+        # 見出し
+        title_font = QFont()
+        title_font.setPixelSize(26)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(
+            QRect(panel_x, panel_y + 18, panel_w, 36),
+            Qt.AlignCenter,
+            "TIME UP!  リザルト",
+        )
+
+        # ハイスコア更新時のみ NEW HIGH SCORE! バッジを表示
+        if is_new_highscore:
+            badge_font = QFont()
+            badge_font.setPixelSize(20)
+            badge_font.setBold(True)
+            painter.setFont(badge_font)
+            painter.setPen(QColor(255, 215, 0))
+            painter.drawText(
+                QRect(panel_x, panel_y + 62, panel_w, 30),
+                Qt.AlignCenter,
+                "NEW HIGH SCORE!",
+            )
+
+        # 最終スコア
+        score_font = QFont()
+        score_font.setPixelSize(28)
+        score_font.setBold(True)
+        painter.setFont(score_font)
+        painter.setPen(QColor(255, 245, 160))
+        painter.drawText(
+            QRect(panel_x, panel_y + 112, panel_w, 40),
+            Qt.AlignCenter,
+            f"最終スコア: {score}",
+        )
+
+        # 最大コンボ数
+        combo_font = QFont()
+        combo_font.setPixelSize(20)
+        combo_font.setBold(True)
+        painter.setFont(combo_font)
+        painter.setPen(QColor(130, 225, 255))
+        painter.drawText(
+            QRect(panel_x, panel_y + 168, panel_w, 32),
+            Qt.AlignCenter,
+            f"最大コンボ: {max_combo}",
+        )
+
+        # リトライ案内
+        retry_font = QFont()
+        retry_font.setPixelSize(16)
+        retry_font.setBold(True)
+        painter.setFont(retry_font)
+        painter.setPen(QColor(220, 230, 245))
+        painter.drawText(
+            QRect(panel_x, panel_y + 240, panel_w, 30),
+            Qt.AlignCenter,
+            "⑤「ゲーム開始！」ボタンでもう一度プレイ",
+        )
+
+        painter.restore()
+
 
 class MainWindow(QMainWindow):
     """フェイスバスター（Face Buster）のメインウィンドウ（DES-008）。"""
@@ -391,13 +496,25 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(controls_layout)
 
-        # ⑥ ステータス・スコア表示バー
+        # ⑥ ステータス・スコア表示バー（スコア・ハイスコア・コンボ・残り時間は 18px 太字強調）
         status_layout = QHBoxLayout()
+        status_layout.setSpacing(16)
         self.status_label = QLabel("画像状態: 未選択", self)
         self.score_label = QLabel("スコア: 0", self)
         self.highscore_label = QLabel("ハイスコア: 0", self)
         self.combo_label = QLabel("コンボ: 0", self)
         self.time_label = QLabel("残り: 30.0秒", self)
+
+        score_bar_font = QFont()
+        score_bar_font.setPixelSize(SCORE_BAR_FONT_PX)
+        score_bar_font.setBold(True)
+        for metric_label in (
+            self.score_label,
+            self.highscore_label,
+            self.combo_label,
+            self.time_label,
+        ):
+            metric_label.setFont(score_bar_font)
 
         status_layout.addWidget(self.status_label, stretch=1)
         status_layout.addWidget(self.score_label)
@@ -407,7 +524,12 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(status_layout)
 
-        # ⑦ ゲームキャンバス
+        # 常時表示の1行ルールガイドラベル（CR-002 / DES-008）
+        self.rule_guide_label = QLabel(RULE_GUIDE_TEXT, self)
+        self.rule_guide_label.setWordWrap(False)
+        root_layout.addWidget(self.rule_guide_label)
+
+        # ⑦ ゲームキャンバス（720×520 座標系を維持）
         self.canvas = GameCanvas(
             engine=self.engine,
             width=CANVAS_WIDTH,
